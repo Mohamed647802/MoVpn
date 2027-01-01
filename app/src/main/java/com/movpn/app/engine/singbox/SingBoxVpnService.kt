@@ -7,7 +7,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.ProxyInfo
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.net.TrafficStats as AndroidTrafficStats
 import android.net.VpnService
 import android.os.Build
@@ -38,6 +39,8 @@ import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class SingBoxVpnService : VpnService() {
 
@@ -48,15 +51,15 @@ class SingBoxVpnService : VpnService() {
         private const val CHANNEL_ID = "movpn_singbox_channel"
         private const val NOTIF_ID = 1001
         private const val LOCAL_MIXED_PORT = 10808
-        private const val TUN_MTU = 1400
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var vpnInterface: ParcelFileDescriptor? = null
     private var singBoxProcess: java.lang.Process? = null
-    private var tun2SocksActive = false
+    private var tun2SocksProcess: java.lang.Process? = null
     private var statsJob: Job? = null
     private var logJob: Job? = null
+    private var t2sLogJob: Job? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -100,57 +103,65 @@ class SingBoxVpnService : VpnService() {
                 cfgFile.writeText(configJson, Charsets.UTF_8)
 
                 val coreBin = File(applicationInfo.nativeLibraryDir, "libsingbox.so")
-                if (!coreBin.exists()) {
-                    throw IllegalStateException("libsingbox.so core not found in APK nativeLibraryDir")
-                }
+                val t2sBin = File(applicationInfo.nativeLibraryDir, "libtun2socks.so")
+                if (!coreBin.exists()) throw IllegalStateException("libsingbox.so missing in APK")
+                if (!t2sBin.exists()) throw IllegalStateException("libtun2socks.so missing in APK")
 
+                // 1) Start Sing-box Core (Local SOCKS5/HTTP Mixed Proxy on 127.0.0.1:10808)
                 val pb = ProcessBuilder(coreBin.absolutePath, "run", "-c", cfgFile.absolutePath)
                     .directory(filesDir)
                     .redirectErrorStream(true)
                 pb.environment()["HOME"] = filesDir.absolutePath
                 pb.environment()["TMPDIR"] = cacheDir.absolutePath
+                pb.environment()["MOVPN_ANDROID_NO_NETLINK"] = "1"
                 AndroidCertHelper.applyTlsEnv(applicationContext, pb.environment())
                 val proc = pb.start()
                 singBoxProcess = proc
 
-                var lastCoreLine = ""
+                val lastCoreLine = AtomicReference("")
                 logJob = scope.launch {
                     runCatching {
                         proc.inputStream.bufferedReader().useLines { lines ->
                             lines.forEach { ln ->
-                                if (ln.isNotBlank()) {
-                                    lastCoreLine = ln.take(180)
-                                    VpnRuntimeBus.appendLog("Core", lastCoreLine)
+                                val clean = ln.trim()
+                                if (clean.isNotBlank()) {
+                                    val shortLine = clean.take(180)
+                                    lastCoreLine.set(shortLine)
+                                    VpnRuntimeBus.appendLog("Core", shortLine)
                                 }
                             }
                         }
                     }
                 }
 
-                // Wait until sing-box is listening on 127.0.0.1:10808 (up to 4 seconds)
-                var ready = false
-                for (attempt in 0 until 20) {
-                    if (!proc.isAlive) {
-                        throw IllegalStateException("Sing-box exited early (code ${proc.exitValue()}): $lastCoreLine")
-                    }
-                    val open = runCatching {
-                        Socket().use { s -> s.connect(InetSocketAddress("127.0.0.1", LOCAL_MIXED_PORT), 250) }
+                // Wait for 127.0.0.1:10808 to accept TCP connections (up to 6s)
+                var portReady = false
+                for (i in 0 until 30) {
+                    if (!proc.isAlive) break
+                    val ok = runCatching {
+                        Socket().use { s -> s.connect(InetSocketAddress("127.0.0.1", LOCAL_MIXED_PORT), 200) }
                         true
                     }.getOrDefault(false)
-                    if (open) {
-                        ready = true
+                    if (ok) {
+                        portReady = true
                         break
                     }
                     delay(200L)
                 }
-                if (!ready) {
-                    throw IllegalStateException("Sing-box core did not open port $LOCAL_MIXED_PORT. $lastCoreLine")
+                if (!proc.isAlive) {
+                    val code = runCatching { proc.exitValue() }.getOrDefault(-1)
+                    throw IllegalStateException(
+                        "Sing-box exited (code=$code): ${lastCoreLine.get().ifBlank { "Check server config" }}"
+                    )
+                }
+                if (!portReady) {
+                    throw IllegalStateException("Sing-box proxy port $LOCAL_MIXED_PORT not listening: ${lastCoreLine.get()}")
                 }
 
-                // Establish real Android TUN Interface + Split Tunneling
+                // 2) Establish Android TUN Interface + Split Tunneling (MoVpn itself excluded to avoid routing loops)
                 val builder = Builder()
                     .setSession("MoVpn • ${profile.name}")
-                    .setMtu(TUN_MTU)
+                    .setMtu(1400)
                     .addAddress("10.10.0.2", 30)
                     .addRoute("0.0.0.0", 0)
                     .addDnsServer(settings.effectiveDnsIp())
@@ -161,39 +172,78 @@ class SingBoxVpnService : VpnService() {
                     builder.setMetered(false)
                 }
 
-                val pfd = builder.establish()
+                val tunPfd = builder.establish()
                     ?: throw IllegalStateException("VPN permission not granted or revoked by Android")
-                vpnInterface = pfd
+                vpnInterface = tunPfd
 
-                // Bridge ALL Android TUN packets (TCP + UDP + DNS) -> socks5://127.0.0.1:10808 via native libtun2socks.so!
-                if (Tun2SocksBridge.isLoaded) {
-                    val dupFd = ParcelFileDescriptor.dup(pfd.fileDescriptor).detachFd()
-                    val rc = Tun2SocksBridge.nativeStart(dupFd, TUN_MTU, "socks5://127.0.0.1:$LOCAL_MIXED_PORT")
-                    if (rc != 0) {
-                        throw IllegalStateException("Tun2Socks engine start failed (rc=$rc)")
+                // 3) Launch pure-Go tun2socks & pass TUN FD via Unix LocalSocket (SCM_RIGHTS)
+                val sockFile = File(filesDir, "tun_fd.sock")
+                if (sockFile.exists()) sockFile.delete()
+
+                val t2sPb = ProcessBuilder(
+                    t2sBin.absolutePath,
+                    "-sock", sockFile.absolutePath,
+                    "-proxy", "socks5://127.0.0.1:$LOCAL_MIXED_PORT",
+                    "-mtu", "1400"
+                ).directory(filesDir).redirectErrorStream(true)
+                t2sPb.environment()["HOME"] = filesDir.absolutePath
+                t2sPb.environment()["TMPDIR"] = cacheDir.absolutePath
+                val t2sProc = t2sPb.start()
+                tun2SocksProcess = t2sProc
+
+                val t2sWaitFd = AtomicBoolean(false)
+                val t2sRunning = AtomicBoolean(false)
+                val lastT2sLine = AtomicReference("")
+
+                t2sLogJob = scope.launch {
+                    runCatching {
+                        t2sProc.inputStream.bufferedReader().useLines { lines ->
+                            lines.forEach { ln ->
+                                val clean = ln.trim()
+                                if (clean.isNotBlank()) {
+                                    val shortLine = clean.take(180)
+                                    lastT2sLine.set(shortLine)
+                                    VpnRuntimeBus.appendLog("TUN", shortLine)
+                                    if (clean.contains("TUN2SOCKS_WAIT_FD")) t2sWaitFd.set(true)
+                                    if (clean.contains("TUN2SOCKS_RUNNING")) t2sRunning.set(true)
+                                }
+                            }
+                        }
                     }
-                    tun2SocksActive = true
-                    VpnRuntimeBus.appendLog("Tun2Socks", "Full system TUN bridge LIVE (fd=$dupFd -> socks5://127.0.0.1:$LOCAL_MIXED_PORT)")
-                } else {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        VpnRuntimeBus.appendLog("Tun2Socks", "WARNING: libtun2socks.so unavailable; falling back to HTTP proxy only.")
-                        builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", LOCAL_MIXED_PORT))
-                    } else {
-                        throw IllegalStateException("Native libtun2socks.so engine missing in APK")
-                    }
+                }
+
+                var w = 0
+                while (!t2sWaitFd.get() && t2sProc.isAlive && w < 30) {
+                    delay(150L)
+                    w++
+                }
+                if (!t2sProc.isAlive || !t2sWaitFd.get()) {
+                    val code = if (!t2sProc.isAlive) runCatching { t2sProc.exitValue() }.getOrDefault(-1) else -1
+                    throw IllegalStateException("TUN engine failed (code=$code): ${lastT2sLine.get()}")
+                }
+
+                // Hand over TUN FileDescriptor via SCM_RIGHTS
+                sendTunFdOverLocalSocket(sockFile, tunPfd)
+
+                w = 0
+                while (!t2sRunning.get() && t2sProc.isAlive && w < 30) {
+                    delay(150L)
+                    w++
+                }
+                if (!t2sProc.isAlive || !t2sRunning.get()) {
+                    val code = if (!t2sProc.isAlive) runCatching { t2sProc.exitValue() }.getOrDefault(-1) else -1
+                    throw IllegalStateException("TUN engine did not start (code=$code): ${lastT2sLine.get()}")
                 }
 
                 val connectedAt = System.currentTimeMillis()
                 VpnRuntimeBus.setState(VpnConnectionState.CONNECTED, profile, EngineType.SING_BOX)
-                VpnRuntimeBus.appendLog("Sing-box", "Connected & routing full device traffic via ${profile.countryFlag} ${profile.name}")
+                VpnRuntimeBus.appendLog("Sing-box", "Full TUN + Sing-box tunnel ACTIVE!")
 
-                // Live traffic + notification updater
                 startTrafficMonitor(profile, connectedAt)
 
-                // Automatic Real IP & Country check through the tunnel
                 if (settings.autoCheckIpOnConnect) {
                     scope.launch {
-                        delay(900L)
+                        delay(1000L)
                         val ipInfo = NetworkTools.checkRealIp(useLocalSingBoxProxy = true)
                         if (ipInfo != null) {
                             VpnRuntimeBus.updateIpCheck(ipInfo)
@@ -207,6 +257,20 @@ class SingBoxVpnService : VpnService() {
                 VpnRuntimeBus.setState(VpnConnectionState.ERROR, profile, EngineType.SING_BOX, error = err.message)
                 stopSelf()
             }
+        }
+    }
+
+    private fun sendTunFdOverLocalSocket(sockFile: File, tunPfd: ParcelFileDescriptor) {
+        val sock = LocalSocket()
+        try {
+            sock.connect(LocalSocketAddress(sockFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+            sock.setFileDescriptorsForSend(arrayOf(tunPfd.fileDescriptor))
+            sock.outputStream.write(1)
+            sock.outputStream.flush()
+            sock.soTimeout = 3000
+            sock.inputStream.read()
+        } finally {
+            runCatching { sock.close() }
         }
     }
 
@@ -244,7 +308,7 @@ class SingBoxVpnService : VpnService() {
             var prevTx = baseTx
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-            while (isActive && singBoxProcess?.isAlive == true) {
+            while (isActive && singBoxProcess?.isAlive == true && tun2SocksProcess?.isAlive == true) {
                 delay(1000L)
                 val curRx = AndroidTrafficStats.getUidRxBytes(uid).coerceAtLeast(baseRx)
                 val curTx = AndroidTrafficStats.getUidTxBytes(uid).coerceAtLeast(baseTx)
@@ -277,15 +341,15 @@ class SingBoxVpnService : VpnService() {
         statsJob = null
         logJob?.cancel()
         logJob = null
-        if (tun2SocksActive) {
-            runCatching { Tun2SocksBridge.nativeStop() }
-            tun2SocksActive = false
-        }
-        runCatching { vpnInterface?.close() }
-        vpnInterface = null
-        runCatching { singBoxProcess?.destroy() }
+        t2sLogJob?.cancel()
+        t2sLogJob = null
+        runCatching { tun2SocksProcess?.destroyForcibly() }
+        tun2SocksProcess = null
         runCatching { singBoxProcess?.destroyForcibly() }
         singBoxProcess = null
+        runCatching { vpnInterface?.close() }
+        vpnInterface = null
+        runCatching { File(filesDir, "tun_fd.sock").delete() }
     }
 
     private fun stopTunnel() {
@@ -315,7 +379,7 @@ class SingBoxVpnService : VpnService() {
         }
     }
 
-    private fun createNotificationChannel() {
+    private fun createChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val ch = NotificationChannel(CHANNEL_ID, "MoVpn Tunnel", NotificationManager.IMPORTANCE_LOW)
         ch.setShowBadge(false)

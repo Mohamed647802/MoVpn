@@ -262,6 +262,7 @@ object SingBoxParser {
                     add(buildJsonObject {
                         put("tag", "proxy-dns")
                         put("address", dnsAddress)
+                        put("address_resolver", "direct-dns")
                         put("detour", "proxy")
                     })
                     add(buildJsonObject {
@@ -297,17 +298,9 @@ object SingBoxParser {
                     put("type", "block")
                     put("tag", "block")
                 })
-                add(buildJsonObject {
-                    put("type", "dns")
-                    put("tag", "dns-out")
-                })
             })
             put("route", buildJsonObject {
                 put("rules", buildJsonArray {
-                    add(buildJsonObject {
-                        put("protocol", "dns")
-                        put("outbound", "dns-out")
-                    })
                     if (settings.bypassLan) {
                         add(buildJsonObject {
                             put("ip_is_private", true)
@@ -316,7 +309,7 @@ object SingBoxParser {
                     }
                 })
                 put("final", "proxy")
-                put("auto_detect_interface", true)
+                put("auto_detect_interface", false)
             })
         }
         return json.encodeToString(JsonObject.serializer(), root)
@@ -326,8 +319,20 @@ object SingBoxParser {
     fun buildKuwaitHostServerConfig(uuid: String, listenPort: Int = 18443): String {
         val root = buildJsonObject {
             put("log", buildJsonObject {
-                put("disabled", true)
                 put("level", "error")
+            })
+            put("dns", buildJsonObject {
+                put("servers", buildJsonArray {
+                    add(buildJsonObject {
+                        put("tag", "cf-dns")
+                        put("address", "1.1.1.1")
+                    })
+                    add(buildJsonObject {
+                        put("tag", "google-dns")
+                        put("address", "8.8.8.8")
+                    })
+                })
+                put("final", "cf-dns")
             })
             put("inbounds", buildJsonArray {
                 add(buildJsonObject {
@@ -408,21 +413,10 @@ object SingBoxParser {
                     if (params["allowInsecure"] == "1" || params["insecure"] == "1") {
                         put("insecure", true)
                     }
-                    val alpnList = params["alpn"]
-                        ?.split(",")
-                        ?.map { it.trim() }
-                        ?.filter { it.isNotBlank() }
-                        ?.takeIf { it.isNotEmpty() }
-                        ?: if (netType == "ws") listOf("http/1.1") else emptyList()
-                    if (alpnList.isNotEmpty()) {
-                        put("alpn", JsonArray(alpnList.map { JsonPrimitive(it) }))
-                    }
-                    if (security == "reality" || netType != "ws") {
-                        put("utls", buildJsonObject {
-                            put("enabled", true)
-                            put("fingerprint", fp)
-                        })
-                    }
+                    put("utls", buildJsonObject {
+                        put("enabled", true)
+                        put("fingerprint", fp)
+                    })
                     if (security == "reality") {
                         put("reality", buildJsonObject {
                             put("enabled", true)

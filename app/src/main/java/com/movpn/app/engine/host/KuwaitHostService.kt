@@ -9,10 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.TrafficStats as AndroidTrafficStats
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
 import android.os.Process
 import androidx.core.app.NotificationCompat
 import com.movpn.app.MainActivity
@@ -21,7 +19,6 @@ import com.movpn.app.core.HostNodeState
 import com.movpn.app.data.MoVpnStore
 import com.movpn.app.engine.AndroidCertHelper
 import com.movpn.app.engine.VpnRuntimeBus
-import com.movpn.app.engine.singbox.SingBoxParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,6 +29,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class KuwaitHostService : Service() {
 
@@ -44,11 +43,9 @@ class KuwaitHostService : Service() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var sbProcess: java.lang.Process? = null
+    private var hostProcess: java.lang.Process? = null
     private var cfProcess: java.lang.Process? = null
     private var statsJob: Job? = null
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -67,37 +64,6 @@ class KuwaitHostService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun acquireLocks() {
-        releaseLocks()
-        runCatching {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MoVpn::KuwaitHostWakeLock").apply {
-                setReferenceCounted(false)
-                acquire(12 * 60 * 60 * 1000L) // up to 12h safe guard
-            }
-        }
-        runCatching {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            wifiLock = wm.createWifiLock(mode, "MoVpn::KuwaitHostWifiLock").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        }
-    }
-
-    private fun releaseLocks() {
-        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
-        wakeLock = null
-        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
-        wifiLock = null
-    }
-
     private fun startHostNode() {
         val store = MoVpnStore(applicationContext)
         val uuid = store.state.value.settings.hostSavedUuid.ifBlank {
@@ -108,56 +74,90 @@ class KuwaitHostService : Service() {
 
         createChannel()
         startForegroundSafe(buildNotification("Starting Kuwait Home Node..."))
-        acquireLocks()
         VpnRuntimeBus.updateHostState {
-            HostNodeState(isRunning = false, isStarting = true, statusText = "Starting Sing-box + Tunnel...", uuid = uuid)
+            HostNodeState(
+                isRunning = false,
+                isStarting = true,
+                statusText = "Starting Private VLESS Server + Tunnel...",
+                uuid = uuid,
+                errorMessage = null
+            )
         }
-        VpnRuntimeBus.appendLog("HostMode", "Initializing Kuwait Home Node (LAN Isolated | No-Logs | Keep-Alive)...")
+        VpnRuntimeBus.appendLog("HostMode", "Initializing Kuwait Home Node (Pure-Go VLESS+WS | LAN Isolated | No-Logs)...")
 
         scope.launch {
             runCatching {
                 stopProcesses()
 
-                val sbBin = File(applicationInfo.nativeLibraryDir, "libsingbox.so")
+                val hostBin = File(applicationInfo.nativeLibraryDir, "libmovpnhost.so")
                 val cfBin = File(applicationInfo.nativeLibraryDir, "libcloudflared.so")
-                if (!sbBin.exists()) throw IllegalStateException("libsingbox.so missing")
-                if (!cfBin.exists()) throw IllegalStateException("libcloudflared.so missing")
+                if (!hostBin.exists()) throw IllegalStateException("libmovpnhost.so missing in APK")
+                if (!cfBin.exists()) throw IllegalStateException("libcloudflared.so missing in APK")
 
-                val hostCfgFile = File(filesDir, "host_server.json")
-                hostCfgFile.writeText(SingBoxParser.buildKuwaitHostServerConfig(uuid, HOST_PORT), Charsets.UTF_8)
+                // 1) Start dedicated pure-Go VLESS+WS server (Zero Netlink, Zero /etc/resolv.conf, LAN Isolated, No-Logs)
+                val hostPb = ProcessBuilder(
+                    hostBin.absolutePath,
+                    "-listen", "127.0.0.1:$HOST_PORT",
+                    "-uuid", uuid,
+                    "-path", "/movpn"
+                ).directory(filesDir).redirectErrorStream(true)
+                hostPb.environment()["HOME"] = filesDir.absolutePath
+                hostPb.environment()["TMPDIR"] = cacheDir.absolutePath
+                AndroidCertHelper.applyTlsEnv(applicationContext, hostPb.environment())
+                val hp = hostPb.start()
+                hostProcess = hp
 
-                // 1) Start local Sing-box VLESS+WS Server (No-Logs, LAN Isolated)
-                val sbPb = ProcessBuilder(sbBin.absolutePath, "run", "-c", hostCfgFile.absolutePath)
-                    .directory(filesDir)
-                    .redirectErrorStream(true)
-                sbPb.environment()["HOME"] = filesDir.absolutePath
-                sbPb.environment()["TMPDIR"] = cacheDir.absolutePath
-                AndroidCertHelper.applyTlsEnv(applicationContext, sbPb.environment())
-                val sbp = sbPb.start()
-                sbProcess = sbp
+                val hostReady = AtomicBoolean(false)
+                val lastHostLine = AtomicReference("")
 
+                // Drain host server logs IMMEDIATELY so we never lose startup output
                 scope.launch {
                     runCatching {
-                        sbp.inputStream.bufferedReader().useLines { lines ->
+                        hp.inputStream.bufferedReader().useLines { lines ->
                             lines.forEach { ln ->
-                                if (ln.isNotBlank()) VpnRuntimeBus.appendLog("HostSB", ln.take(180))
+                                val clean = ln.trim()
+                                if (clean.isNotBlank()) {
+                                    val shortLine = clean.take(180)
+                                    lastHostLine.set(shortLine)
+                                    VpnRuntimeBus.appendLog("HostCore", shortLine)
+                                    if (clean.contains("MOVPN_HOST_READY")) {
+                                        hostReady.set(true)
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                delay(550L)
-                if (!sbp.isAlive) {
-                    throw IllegalStateException("Local Sing-box server failed to start (exit ${sbp.exitValue()})")
+                // Wait up to 6 seconds for MOVPN_HOST_READY
+                var waitHost = 0
+                while (!hostReady.get() && hp.isAlive && waitHost < 30) {
+                    delay(200L)
+                    waitHost++
+                }
+                if (!hp.isAlive) {
+                    val code = runCatching { hp.exitValue() }.getOrDefault(-1)
+                    throw IllegalStateException(
+                        "Host server exited (code=$code): ${lastHostLine.get().ifBlank { "no output" }}"
+                    )
+                }
+                if (!hostReady.get()) {
+                    throw IllegalStateException("Host server did not report ready: ${lastHostLine.get()}")
                 }
 
-                // 2) Start Cloudflared Quick Tunnel (bypasses Kuwait 5G/Router CGNAT automatically)
+                VpnRuntimeBus.updateHostState {
+                    it.copy(statusText = "Opening Cloudflare Quick Tunnel...")
+                }
+
+                // 2) Start Cloudflared Quick Tunnel (bypasses Kuwait 5G/Router CGNAT via HTTP/2 over port 443)
                 val cfPb = ProcessBuilder(
                     cfBin.absolutePath,
                     "tunnel",
                     "--no-autoupdate",
                     "--url", "http://127.0.0.1:$HOST_PORT",
-                    "--protocol", "http2"
+                    "--protocol", "http2",
+                    "--edge-ip-version", "4",
+                    "--metrics", "127.0.0.1:0"
                 ).directory(filesDir).redirectErrorStream(true)
                 cfPb.environment()["HOME"] = filesDir.absolutePath
                 cfPb.environment()["TMPDIR"] = cacheDir.absolutePath
@@ -166,35 +166,39 @@ class KuwaitHostService : Service() {
                 cfProcess = cfp
 
                 val urlRegex = Regex("https://([a-zA-Z0-9-]+\\.trycloudflare\\.com)")
-                var tunnelHost: String? = null
-                var lastCfLine = ""
+                val tunnelHost = AtomicReference<String?>(null)
+                val lastCfLine = AtomicReference("")
 
                 scope.launch {
                     runCatching {
                         cfp.inputStream.bufferedReader().useLines { lines ->
                             lines.forEach { line ->
-                                if (line.isNotBlank()) {
-                                    lastCfLine = line.take(160)
-                                    VpnRuntimeBus.appendLog("HostCF", lastCfLine)
+                                val clean = line.trim()
+                                if (clean.isNotBlank()) {
+                                    val shortLine = clean.take(180)
+                                    lastCfLine.set(shortLine)
+                                    VpnRuntimeBus.appendLog("HostCF", shortLine)
                                 }
-                                if (tunnelHost == null) {
-                                    val m = urlRegex.find(line)
+                                if (tunnelHost.get() == null) {
+                                    val m = urlRegex.find(clean)
                                     if (m != null) {
-                                        tunnelHost = m.groupValues[1]
-                                        val shareUri = "vless://$uuid@$tunnelHost:443?encryption=none&security=tls&sni=$tunnelHost&alpn=http%2F1.1&type=ws&path=%2Fmovpn#Kuwait-Home-Node-%F0%9F%87%B0%F0%9F%87%BC"
-                                        VpnRuntimeBus.updateHostState {
-                                            it.copy(
-                                                isRunning = true,
-                                                isStarting = false,
-                                                statusText = "LIVE • Kuwait Home Node",
-                                                tunnelHost = tunnelHost!!,
-                                                shareUri = shareUri,
-                                                errorMessage = null
-                                            )
+                                        val foundHost = m.groupValues[1]
+                                        if (tunnelHost.compareAndSet(null, foundHost)) {
+                                            val shareUri = "vless://$uuid@$foundHost:443?encryption=none&security=tls&sni=$foundHost&type=ws&path=%2Fmovpn#Kuwait-Home-Node-%F0%9F%87%B0%F0%9F%87%BC"
+                                            VpnRuntimeBus.updateHostState {
+                                                it.copy(
+                                                    isRunning = true,
+                                                    isStarting = false,
+                                                    statusText = "LIVE • Kuwait Home Node",
+                                                    tunnelHost = foundHost,
+                                                    shareUri = shareUri,
+                                                    errorMessage = null
+                                                )
+                                            }
+                                            VpnRuntimeBus.appendLog("HostMode", "LIVE! Tunnel ready: $foundHost")
+                                            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                                            nm.notify(NOTIF_ID, buildNotification("LIVE • $foundHost"))
                                         }
-                                        VpnRuntimeBus.appendLog("HostMode", "LIVE! Tunnel ready: $tunnelHost")
-                                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                                        nm.notify(NOTIF_ID, buildNotification("LIVE • $tunnelHost"))
                                     }
                                 }
                             }
@@ -202,32 +206,39 @@ class KuwaitHostService : Service() {
                     }
                 }
 
-                // Wait up to 35 seconds for tunnel hostname
+                // Wait up to 40 seconds for tunnel hostname
                 var waited = 0
-                while (tunnelHost == null && waited < 35 && cfp.isAlive) {
+                while (tunnelHost.get() == null && waited < 40 && cfp.isAlive && hp.isAlive) {
                     delay(1000L)
                     waited++
                 }
-                if (tunnelHost == null) {
-                    throw IllegalStateException("Could not acquire tunnel URL. Last log: ${lastCfLine.ifBlank { "Check internet connection" }}")
+                if (tunnelHost.get() == null) {
+                    val cfCode = if (!cfp.isAlive) " (exit=${runCatching { cfp.exitValue() }.getOrDefault(-1)})" else ""
+                    throw IllegalStateException(
+                        "Tunnel failed$cfCode: ${lastCfLine.get().ifBlank { "Check internet connection & retry" }}"
+                    )
                 }
 
-                // Track data usage on host
+                // Track relayed bandwidth on host
                 val uid = Process.myUid()
                 val baseRx = AndroidTrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
                 val baseTx = AndroidTrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
                 statsJob = scope.launch {
-                    while (isActive && sbProcess?.isAlive == true && cfProcess?.isAlive == true) {
+                    while (isActive && hostProcess?.isAlive == true && cfProcess?.isAlive == true) {
                         delay(1500L)
                         val rx = (AndroidTrafficStats.getUidRxBytes(uid) - baseRx).coerceAtLeast(0L)
                         val tx = (AndroidTrafficStats.getUidTxBytes(uid) - baseTx).coerceAtLeast(0L)
                         VpnRuntimeBus.updateHostState { it.copy(rxBytes = rx, txBytes = tx) }
                     }
+                    if (VpnRuntimeBus.hostState.value.isRunning) {
+                        VpnRuntimeBus.appendLog("HostMode", "Host process stopped unexpectedly.")
+                        stopHostNode()
+                        stopSelf()
+                    }
                 }
             }.onFailure { err ->
                 VpnRuntimeBus.appendLog("HostMode", "ERROR: ${err.message}")
                 stopProcesses()
-                releaseLocks()
                 VpnRuntimeBus.updateHostState {
                     HostNodeState(
                         isRunning = false,
@@ -248,21 +259,21 @@ class KuwaitHostService : Service() {
         statsJob = null
         runCatching { cfProcess?.destroyForcibly() }
         cfProcess = null
-        runCatching { sbProcess?.destroyForcibly() }
-        sbProcess = null
+        runCatching { hostProcess?.destroyForcibly() }
+        hostProcess = null
     }
 
     private fun stopHostNode() {
         stopProcesses()
-        releaseLocks()
-        VpnRuntimeBus.updateHostState { it.copy(isRunning = false, isStarting = false, statusText = "Stopped", shareUri = "", tunnelHost = "") }
+        VpnRuntimeBus.updateHostState {
+            it.copy(isRunning = false, isStarting = false, statusText = "Stopped", shareUri = "", tunnelHost = "")
+        }
         VpnRuntimeBus.appendLog("HostMode", "Kuwait Home Node stopped.")
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     override fun onDestroy() {
         stopProcesses()
-        releaseLocks()
         scope.cancel()
         super.onDestroy()
     }
