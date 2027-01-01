@@ -1,0 +1,3 @@
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keep class com.movpn.app.core.** { *; }
+-keep class kotlinx.serialization.** { *; }
