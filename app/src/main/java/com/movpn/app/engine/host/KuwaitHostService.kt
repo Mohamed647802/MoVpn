@@ -116,7 +116,7 @@ class KuwaitHostService : Service() {
                 val cfp = cfPb.start()
                 cfProcess = cfp
 
-                val urlRegex = Regex("https://([a-zA-Z0-9-]+\.trycloudflare\.com)")
+                val urlRegex = Regex("https://([a-zA-Z0-9-]+\\.trycloudflare\\.com)")
                 var tunnelHost: String? = null
 
                 scope.launch {

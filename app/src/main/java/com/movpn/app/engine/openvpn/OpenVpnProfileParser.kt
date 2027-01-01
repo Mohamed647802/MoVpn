@@ -20,7 +20,7 @@ object OpenVpnProfileParser {
         text.lines().forEach { rawLine ->
             val line = rawLine.trim()
             if (line.isBlank() || line.startsWith("#") || line.startsWith(";")) return@forEach
-            val parts = line.split(Regex("\s+"))
+            val parts = line.split(Regex("\\s+"))
             when (parts.firstOrNull()?.lowercase()) {
                 "remote" -> {
                     if (host.isBlank() && parts.size >= 2) {

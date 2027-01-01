@@ -213,8 +213,7 @@ class MoVpnViewModel(app: Application) : AndroidViewModel(app) {
         val trimmed = raw.trim()
         if (trimmed.isBlank()) return
         // Check if user pasted an http(s) subscription URL
-        if ((trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) && !trimmed.contains("
-")) {
+        if ((trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) && !trimmed.contains("\n")) {
             addAndRefreshSubscription(name = sourceLabel.ifBlank { "Subscription" }, url = trimmed)
             return
         }

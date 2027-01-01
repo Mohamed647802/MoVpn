@@ -90,9 +90,7 @@ class OpenVpnService : VpnService() {
                 val authFile = File(ovpnDir, "auth.txt")
                 var finalConfig = profile.rawUriOrConfig
                 if (profile.ovpnUsername.isNotBlank()) {
-                    authFile.writeText("${profile.ovpnUsername}
-${profile.ovpnPassword}
-", Charsets.UTF_8)
+                    authFile.writeText("${profile.ovpnUsername}\n${profile.ovpnPassword}\n", Charsets.UTF_8)
                     finalConfig = finalConfig.replace(Regex("(?m)^auth-user-pass.*$"), "auth-user-pass ${authFile.absolutePath}")
                 }
                 val cfgFile = File(ovpnDir, "active.ovpn")

@@ -40,7 +40,7 @@ object SingBoxParser {
         // Check if Base64-encoded subscription list
         val decodedText = if (!trimmed.contains("://") && trimmed.length > 16) {
             runCatching {
-                val clean = trimmed.replace("\s+".toRegex(), "")
+                val clean = trimmed.replace("\\s+".toRegex(), "")
                 val pad = when (clean.length % 4) {
                     2 -> clean + "=="
                     3 -> clean + "="

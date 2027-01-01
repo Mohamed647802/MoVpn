@@ -32,14 +32,18 @@ jobs:
             echo "${{ secrets.MOVPN_KEYSTORE_B64 }}" | base64 -d > movpn_release.jks
             echo "Restored persistent keystore from GitHub Secret."
           elif [ ! -f movpn_release.jks ]; then
-            keytool -genkeypair -v -keystore movpn_release.jks -alias movpn               -keyalg RSA -keysize 2048 -validity 10000               -storepass "MoVpnKeystore2027!" -keypass "MoVpnKeystore2027!"               -dname "CN=MoVpn, OU=Private, O=MoVpn, L=Cairo, S=EG, C=EG"
+            keytool -genkeypair -v -keystore movpn_release.jks -alias movpn \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "MoVpnKeystore2027!" -keypass "MoVpnKeystore2027!" \
+              -dname "CN=MoVpn, OU=Private, O=MoVpn, L=Cairo, S=EG, C=EG"
             echo "Generated signing keystore."
           fi
 
       - name: Bundle Official Sing-box & Cloudflared arm64 Cores
         run: |
           mkdir -p app/src/main/jniLibs/arm64-v8a
-          SB_URL=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest             | grep -oE 'https://[^"]+linux-arm64\.tar\.gz' | head -n 1 || true)
+          SB_URL=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+            | grep -oE 'https://[^"]+linux-arm64\.tar\.gz' | head -n 1 || true)
           echo "Detected sing-box URL: $SB_URL"
           if [ -n "$SB_URL" ]; then
             curl -fL -o /tmp/sing-box.tar.gz "$SB_URL"
@@ -58,7 +62,7 @@ jobs:
 
       - name: Detect App Version
         run: |
-          VERSION=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*//')
+          VERSION=$(awk -F'"' '/versionName/ {print $2; exit}' app/build.gradle.kts)
           if [ -z "$VERSION" ]; then VERSION="1.0.0"; fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "Detected version: $VERSION"
