@@ -7,7 +7,10 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.widget.Toast
+import android.graphics.Color as AndroidColor
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -71,6 +74,10 @@ class MainActivity : ComponentActivity() {
     private val viewModel: MoVpnViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        )
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
 
@@ -350,7 +357,7 @@ private fun MoVpnAppRoot(viewModel: MoVpnViewModel) {
                             onOpenHostMode = { subStack.add(SubRoute.HOST_MODE) },
                             onOpenSplitTunneling = { subStack.add(SubRoute.SPLIT_TUNNEL) },
                             onOpenKillSwitch = viewModel::openAndroidKillSwitchSettings,
-                            onExportBackup = { exportBackupLauncher.launch("MoVpn_Backup_v1.0.1.json") },
+                            onExportBackup = { exportBackupLauncher.launch("MoVpn_Backup_v1.0.2.json") },
                             onImportMultiFileBackup = { importMultiBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
                             onClearLogs = { VpnRuntimeBus.clearLogs() }
                         )

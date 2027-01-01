@@ -21,10 +21,10 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Set up Go for Static Android ARM64 Cores
+      - name: Set up Go 1.23 for Android ARM64 Cores
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version: '1.23.6'
 
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
@@ -44,12 +44,11 @@ jobs:
             echo "Generated signing keystore."
           fi
 
-      - name: Build Pure-Static Android-Compatible Sing-box & Cloudflared (arm64-v8a)
-        env:
-          GOTOOLCHAIN: auto
+      - name: Build Pure-Static Sing-box + Cloudflared & Native JNI Tun2Socks (arm64-v8a)
         run: |
           set -euo pipefail
-          mkdir -p app/src/main/jniLibs/arm64-v8a
+          JNI_DIR="$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JNI_DIR"
 
           cat > /tmp/android_dns_fix.go << 'GOEOF'
           package main
@@ -58,6 +57,7 @@ jobs:
           	"context"
           	"net"
           	"os"
+          	"strings"
           	"time"
           )
 
@@ -66,62 +66,171 @@ jobs:
           		net.DefaultResolver = &net.Resolver{
           			PreferGo: true,
           			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-          				d := net.Dialer{Timeout: 5 * time.Second}
-          				if conn, err := d.DialContext(ctx, "udp", "1.1.1.1:53"); err == nil {
-          					return conn, nil
+          				d := net.Dialer{Timeout: 4 * time.Second}
+          				servers := []string{}
+          				if envDns := strings.TrimSpace(os.Getenv("MOVPN_DNS")); envDns != "" {
+          					for _, s := range strings.Split(envDns, ",") {
+          						s = strings.TrimSpace(s)
+          						if s != "" {
+          							servers = append(servers, s)
+          						}
+          					}
           				}
-          				return d.DialContext(ctx, "udp", "8.8.8.8:53")
+          				servers = append(servers, "1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53")
+          				var lastErr error
+          				for _, srv := range servers {
+          					conn, err := d.DialContext(ctx, "udp", srv)
+          					if err == nil {
+          						return conn, nil
+          					}
+          					lastErr = err
+          				}
+          				return nil, lastErr
           			},
           		}
           	}
           }
           GOEOF
 
-          echo "=== [1/2] Building pure-static sing-box v1.10.7 (linux/arm64, CGO_ENABLED=0 + Android DNS fix) ==="
+          echo "=== [1/3] Building pure-static sing-box v1.10.7 (linux/arm64, CGO_ENABLED=0 + MOVPN_DNS) ==="
           rm -rf /tmp/sing-box-src
           git clone --depth 1 --branch v1.10.7 https://github.com/SagerNet/sing-box.git /tmp/sing-box-src
           cp /tmp/android_dns_fix.go /tmp/sing-box-src/cmd/sing-box/android_dns_fix.go
           (
             cd /tmp/sing-box-src
-            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
-              -v -trimpath \
+            GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+              -trimpath \
               -tags "with_quic,with_utls,with_reality_server,with_wireguard,with_clash_api" \
-              -ldflags "-s -w" \
-              -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libsingbox.so" \
+              -ldflags "-s -w -checklinkname=0" \
+              -o "$JNI_DIR/libsingbox.so" \
               ./cmd/sing-box
           )
 
-          echo "=== [2/2] Building pure-static cloudflared (linux/arm64, CGO_ENABLED=0 + Android DNS fix) ==="
+          echo "=== [2/3] Building pure-static cloudflared (linux/arm64, CGO_ENABLED=0 + MOVPN_DNS) ==="
           rm -rf /tmp/cloudflared-src
           git clone --depth 1 https://github.com/cloudflare/cloudflared.git /tmp/cloudflared-src
           cp /tmp/android_dns_fix.go /tmp/cloudflared-src/cmd/cloudflared/android_dns_fix.go
           (
             cd /tmp/cloudflared-src
-            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
-              -v -trimpath \
+            GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+              -trimpath \
               -ldflags "-s -w" \
-              -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libcloudflared.so" \
+              -o "$JNI_DIR/libcloudflared.so" \
               ./cmd/cloudflared
           )
 
-          chmod 755 app/src/main/jniLibs/arm64-v8a/libsingbox.so app/src/main/jniLibs/arm64-v8a/libcloudflared.so
-          echo "=== Verifying ELF Static Linking (MUST NOT reference ld-linux!) ==="
-          file app/src/main/jniLibs/arm64-v8a/libsingbox.so app/src/main/jniLibs/arm64-v8a/libcloudflared.so
-          ls -lh app/src/main/jniLibs/arm64-v8a/
-          if readelf -l app/src/main/jniLibs/arm64-v8a/libsingbox.so | grep -q "INTERP"; then
+          echo "=== [3/3] Building native Android JNI libtun2socks.so (xjasonlyu/tun2socks v2.5.2) ==="
+          NDK_CLANG=$(find "${ANDROID_NDK_LATEST_HOME:-/nonexistent}" "${ANDROID_NDK_HOME:-/nonexistent}" "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" /usr/local/lib/android/sdk/ndk -name 'aarch64-linux-android26-clang' 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$NDK_CLANG" ]; then
+            echo "Installing Android NDK via sdkmanager..."
+            yes | sdkmanager "ndk;26.3.11579264" >/dev/null
+            NDK_CLANG=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -name 'aarch64-linux-android26-clang' | sort -V | tail -n 1)
+          fi
+          echo "Using NDK clang: $NDK_CLANG"
+
+          rm -rf /tmp/tun2socks-src
+          git clone --depth 1 --branch v2.5.2 https://github.com/xjasonlyu/tun2socks.git /tmp/tun2socks-src
+          mkdir -p /tmp/tun2socks-src/android_jni
+          cat > /tmp/tun2socks-src/android_jni/jni_bridge.go << 'JNIEOF'
+          package main
+
+          /*
+          #include <jni.h>
+          #include <stdlib.h>
+
+          static const char* movpnGetStr(JNIEnv* env, jstring s) {
+              return (*env)->GetStringUTFChars(env, s, 0);
+          }
+          static void movpnRelStr(JNIEnv* env, jstring s, const char* c) {
+              (*env)->ReleaseStringUTFChars(env, s, c);
+          }
+          */
+          import "C"
+          import (
+          	"fmt"
+          	"sync"
+
+          	"github.com/xjasonlyu/tun2socks/v2/engine"
+          )
+
+          var (
+          	bridgeMu sync.Mutex
+          	started  bool
+          )
+
+          //export Java_com_movpn_app_engine_singbox_Tun2SocksBridge_nativeStart
+          func Java_com_movpn_app_engine_singbox_Tun2SocksBridge_nativeStart(
+          	env *C.JNIEnv, _ C.jclass, tunFd C.jint, mtu C.jint, proxyJ C.jstring,
+          ) C.jint {
+          	bridgeMu.Lock()
+          	defer bridgeMu.Unlock()
+
+          	if started {
+          		engine.Stop()
+          		started = false
+          	}
+
+          	cProxy := C.movpnGetStr(env, proxyJ)
+          	proxy := C.GoString(cProxy)
+          	C.movpnRelStr(env, proxyJ, cProxy)
+
+          	key := &engine.Key{
+          		MTU:      int(mtu),
+          		Device:   fmt.Sprintf("fd://%d", int(tunFd)),
+          		Proxy:    proxy,
+          		LogLevel: "silent",
+          	}
+          	engine.Insert(key)
+          	engine.Start()
+          	started = true
+          	return 0
+          }
+
+          //export Java_com_movpn_app_engine_singbox_Tun2SocksBridge_nativeStop
+          func Java_com_movpn_app_engine_singbox_Tun2SocksBridge_nativeStop(
+          	_ *C.JNIEnv, _ C.jclass,
+          ) {
+          	bridgeMu.Lock()
+          	defer bridgeMu.Unlock()
+          	if started {
+          		engine.Stop()
+          		started = false
+          	}
+          }
+
+          func main() {}
+          JNIEOF
+
+          (
+            cd /tmp/tun2socks-src
+            GOTOOLCHAIN=local CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
+              CC="$NDK_CLANG" \
+              CGO_LDFLAGS="-Wl,-z,max-page-size=16384" \
+              go build -trimpath -buildmode=c-shared \
+              -ldflags "-s -w -checklinkname=0" \
+              -o "$JNI_DIR/libtun2socks.so" \
+              ./android_jni
+          )
+          rm -f "$JNI_DIR/libtun2socks.h"
+
+          chmod 755 "$JNI_DIR/libsingbox.so" "$JNI_DIR/libcloudflared.so" "$JNI_DIR/libtun2socks.so"
+          echo "=== Verifying All 3 ARM64 Native Binaries ==="
+          file "$JNI_DIR/libsingbox.so" "$JNI_DIR/libcloudflared.so" "$JNI_DIR/libtun2socks.so"
+          ls -lh "$JNI_DIR/"
+          if readelf -l "$JNI_DIR/libsingbox.so" | grep -q "INTERP"; then
             echo "FATAL: libsingbox.so is dynamically linked!"
             exit 1
           fi
-          if readelf -l app/src/main/jniLibs/arm64-v8a/libcloudflared.so | grep -q "INTERP"; then
+          if readelf -l "$JNI_DIR/libcloudflared.so" | grep -q "INTERP"; then
             echo "FATAL: libcloudflared.so is dynamically linked!"
             exit 1
           fi
-          echo "VERIFIED: Both binaries are 100% statically linked ARM64 ELF executables!"
+          echo "VERIFIED: libsingbox.so + libcloudflared.so (100% static) + libtun2socks.so (Android NDK JNI) ready!"
 
       - name: Detect App Version
         run: |
           VERSION=$(awk -F'"' '/versionName/ {print $2; exit}' app/build.gradle.kts)
-          if [ -z "$VERSION" ]; then VERSION="1.0.1"; fi
+          if [ -z "$VERSION" ]; then VERSION="1.0.2"; fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "Detected version: $VERSION"
 
@@ -144,8 +253,10 @@ jobs:
           tag_name: v${{ env.VERSION }}
           name: MoVpn v${{ env.VERSION }}
           body: |
-            ### MoVpn v${{ env.VERSION }} (Android arm64-v8a)
-            - **Fixed `error=2, No such file or directory` on Android:** Compiled pure-static ARM64 ELF binaries (`libsingbox.so` v1.10.7 + `libcloudflared.so`) with zero glibc `ld-linux` dependency and automatic Android DNS resolver fallback (`1.1.1.1` / `8.8.8.8`).
-            - **Added `AndroidCertHelper`:** Automatically exports `AndroidCAStore` for TLS verification on Android 8–16+.
-            - **Fixed Status Bar Overlap:** Added safe `statusBarsPadding()` & `navigationBarsPadding()` on Host Mode and Split Tunneling screens for Android 15 edge-to-edge displays.
+            ### MoVpn v${{ env.VERSION }} — Root-Cause Architecture Overhaul (Android arm64-v8a)
+            - **Real System-Wide TUN VPN (`libtun2socks.so` JNI):** Bridges ALL device TCP/UDP/DNS traffic from Android TUN fd directly into `sing-box` SOCKS5 (fixes apps/browsers hanging when connected).
+            - **Fixed Cloudflare WebSocket ALPN (`http/1.1`):** Prevents uTLS `h2` mismatch on `*.trycloudflare.com` Kuwait Home Nodes.
+            - **Zero-Leak DNS + Real System DNS (`MOVPN_DNS`):** Hijacks TUN DNS queries inside `sing-box` and passes Android's live Wi-Fi/4G DNS servers to pure-static Go binaries.
+            - **Unkillable Kuwait Host Mode:** Added `PARTIAL_WAKE_LOCK`, `WifiLock`, and one-tap Battery Optimization exemption button.
+            - **Android 15 Edge-to-Edge UI Fix:** Clean `enableEdgeToEdge()` and safe insets across all screens.
           files: MoVpn-v${{ env.VERSION }}-arm64-v8a.apk

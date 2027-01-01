@@ -1,8 +1,10 @@
 package com.movpn.app.engine
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.util.Base64
 import java.io.File
+import java.net.Inet4Address
 import java.security.KeyStore
 import java.security.cert.X509Certificate
 
@@ -41,6 +43,31 @@ object AndroidCertHelper {
         }.getOrNull()
     }
 
+    /**
+     * Discovers the active Wi-Fi/Cellular DNS servers from Android ConnectivityManager
+     * so Go binaries never fail due to missing /etc/resolv.conf on Android.
+     */
+    fun discoverActiveDnsList(context: Context): String {
+        val list = LinkedHashSet<String>()
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val net = cm?.activeNetwork
+            val lp = if (net != null) cm.getLinkProperties(net) else null
+            lp?.dnsServers?.forEach { addr ->
+                val host = addr.hostAddress?.substringBefore("%") ?: return@forEach
+                if (addr is Inet4Address) {
+                    list.add("$host:53")
+                } else {
+                    list.add("[$host]:53")
+                }
+            }
+        }
+        list.add("1.1.1.1:53")
+        list.add("8.8.8.8:53")
+        list.add("9.9.9.9:53")
+        return list.joinToString(",")
+    }
+
     fun applyTlsEnv(context: Context, env: MutableMap<String, String>) {
         ensureCaBundleFile(context)?.let { pem ->
             env["SSL_CERT_FILE"] = pem.absolutePath
@@ -51,5 +78,6 @@ object AndroidCertHelper {
         if (dirs.isNotBlank()) {
             env["SSL_CERT_DIR"] = dirs
         }
+        env["MOVPN_DNS"] = discoverActiveDnsList(context)
     }
 }

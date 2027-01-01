@@ -9,8 +9,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.TrafficStats as AndroidTrafficStats
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.Process
 import androidx.core.app.NotificationCompat
 import com.movpn.app.MainActivity
@@ -45,6 +47,8 @@ class KuwaitHostService : Service() {
     private var sbProcess: java.lang.Process? = null
     private var cfProcess: java.lang.Process? = null
     private var statsJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -63,6 +67,37 @@ class KuwaitHostService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun acquireLocks() {
+        releaseLocks()
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MoVpn::KuwaitHostWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(12 * 60 * 60 * 1000L) // up to 12h safe guard
+            }
+        }
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "MoVpn::KuwaitHostWifiLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wakeLock = null
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        wifiLock = null
+    }
+
     private fun startHostNode() {
         val store = MoVpnStore(applicationContext)
         val uuid = store.state.value.settings.hostSavedUuid.ifBlank {
@@ -73,10 +108,11 @@ class KuwaitHostService : Service() {
 
         createChannel()
         startForegroundSafe(buildNotification("Starting Kuwait Home Node..."))
+        acquireLocks()
         VpnRuntimeBus.updateHostState {
             HostNodeState(isRunning = false, isStarting = true, statusText = "Starting Sing-box + Tunnel...", uuid = uuid)
         }
-        VpnRuntimeBus.appendLog("HostMode", "Initializing Kuwait Home Node (LAN Isolated | No-Logs)...")
+        VpnRuntimeBus.appendLog("HostMode", "Initializing Kuwait Home Node (LAN Isolated | No-Logs | Keep-Alive)...")
 
         scope.launch {
             runCatching {
@@ -100,9 +136,19 @@ class KuwaitHostService : Service() {
                 val sbp = sbPb.start()
                 sbProcess = sbp
 
-                delay(500L)
+                scope.launch {
+                    runCatching {
+                        sbp.inputStream.bufferedReader().useLines { lines ->
+                            lines.forEach { ln ->
+                                if (ln.isNotBlank()) VpnRuntimeBus.appendLog("HostSB", ln.take(180))
+                            }
+                        }
+                    }
+                }
+
+                delay(550L)
                 if (!sbp.isAlive) {
-                    throw IllegalStateException("Local Sing-box server failed to start")
+                    throw IllegalStateException("Local Sing-box server failed to start (exit ${sbp.exitValue()})")
                 }
 
                 // 2) Start Cloudflared Quick Tunnel (bypasses Kuwait 5G/Router CGNAT automatically)
@@ -118,16 +164,6 @@ class KuwaitHostService : Service() {
                 AndroidCertHelper.applyTlsEnv(applicationContext, cfPb.environment())
                 val cfp = cfPb.start()
                 cfProcess = cfp
-
-                scope.launch {
-                    runCatching {
-                        sbp.inputStream.bufferedReader().useLines { lines ->
-                            lines.forEach { ln ->
-                                if (ln.isNotBlank()) VpnRuntimeBus.appendLog("HostSB", ln.take(180))
-                            }
-                        }
-                    }
-                }
 
                 val urlRegex = Regex("https://([a-zA-Z0-9-]+\\.trycloudflare\\.com)")
                 var tunnelHost: String? = null
@@ -145,7 +181,7 @@ class KuwaitHostService : Service() {
                                     val m = urlRegex.find(line)
                                     if (m != null) {
                                         tunnelHost = m.groupValues[1]
-                                        val shareUri = "vless://$uuid@$tunnelHost:443?encryption=none&security=tls&sni=$tunnelHost&type=ws&path=%2Fmovpn#Kuwait-Home-Node-%F0%9F%87%B0%F0%9F%87%BC"
+                                        val shareUri = "vless://$uuid@$tunnelHost:443?encryption=none&security=tls&sni=$tunnelHost&alpn=http%2F1.1&type=ws&path=%2Fmovpn#Kuwait-Home-Node-%F0%9F%87%B0%F0%9F%87%BC"
                                         VpnRuntimeBus.updateHostState {
                                             it.copy(
                                                 isRunning = true,
@@ -191,6 +227,7 @@ class KuwaitHostService : Service() {
             }.onFailure { err ->
                 VpnRuntimeBus.appendLog("HostMode", "ERROR: ${err.message}")
                 stopProcesses()
+                releaseLocks()
                 VpnRuntimeBus.updateHostState {
                     HostNodeState(
                         isRunning = false,
@@ -217,6 +254,7 @@ class KuwaitHostService : Service() {
 
     private fun stopHostNode() {
         stopProcesses()
+        releaseLocks()
         VpnRuntimeBus.updateHostState { it.copy(isRunning = false, isStarting = false, statusText = "Stopped", shareUri = "", tunnelHost = "") }
         VpnRuntimeBus.appendLog("HostMode", "Kuwait Home Node stopped.")
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -224,6 +262,7 @@ class KuwaitHostService : Service() {
 
     override fun onDestroy() {
         stopProcesses()
+        releaseLocks()
         scope.cancel()
         super.onDestroy()
     }

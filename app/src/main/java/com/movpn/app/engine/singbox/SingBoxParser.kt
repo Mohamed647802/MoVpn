@@ -297,9 +297,17 @@ object SingBoxParser {
                     put("type", "block")
                     put("tag", "block")
                 })
+                add(buildJsonObject {
+                    put("type", "dns")
+                    put("tag", "dns-out")
+                })
             })
             put("route", buildJsonObject {
                 put("rules", buildJsonArray {
+                    add(buildJsonObject {
+                        put("protocol", "dns")
+                        put("outbound", "dns-out")
+                    })
                     if (settings.bypassLan) {
                         add(buildJsonObject {
                             put("ip_is_private", true)
@@ -400,10 +408,21 @@ object SingBoxParser {
                     if (params["allowInsecure"] == "1" || params["insecure"] == "1") {
                         put("insecure", true)
                     }
-                    put("utls", buildJsonObject {
-                        put("enabled", true)
-                        put("fingerprint", fp)
-                    })
+                    val alpnList = params["alpn"]
+                        ?.split(",")
+                        ?.map { it.trim() }
+                        ?.filter { it.isNotBlank() }
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: if (netType == "ws") listOf("http/1.1") else emptyList()
+                    if (alpnList.isNotEmpty()) {
+                        put("alpn", JsonArray(alpnList.map { JsonPrimitive(it) }))
+                    }
+                    if (security == "reality" || netType != "ws") {
+                        put("utls", buildJsonObject {
+                            put("enabled", true)
+                            put("fingerprint", fp)
+                        })
+                    }
                     if (security == "reality") {
                         put("reality", buildJsonObject {
                             put("enabled", true)

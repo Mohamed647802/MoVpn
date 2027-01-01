@@ -1,6 +1,8 @@
 package com.movpn.app.ui.screens
 
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -297,10 +299,29 @@ fun HostModeScreen(
                             Text(if (isArabic) "مفتاح التشفير الخاص (UUID)" else "Private Node UUID", style = MaterialTheme.typography.titleMedium, fontSize = 13.sp)
                         }
                         Text(savedUuid, color = AppTextSecondary, fontSize = 11.sp)
-                        OutlinedButton(onClick = onRegenerateUuid, shape = RoundedCornerShape(10.dp)) {
-                            Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (isArabic) "توليد مفتاح جديد للأمان" else "Regenerate Security UUID", fontSize = 12.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(onClick = onRegenerateUuid, shape = RoundedCornerShape(10.dp), modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(if (isArabic) "توليد UUID جديد" else "New UUID", fontSize = 11.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                            data = Uri.parse("package:${context.packageName}")
+                                        }
+                                        context.startActivity(i)
+                                    }.onFailure {
+                                        runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, AppPrimary.copy(alpha = 0.6f)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(if (isArabic) "منع إغلاق الخلفية" else "Keep Alive", color = AppPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
