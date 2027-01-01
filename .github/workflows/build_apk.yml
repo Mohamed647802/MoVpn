@@ -152,7 +152,7 @@ jobs:
       - name: Detect App Version
         run: |
           VERSION=$(awk -F'"' '/versionName/ {print $2; exit}' app/build.gradle.kts)
-          if [ -z "$VERSION" ]; then VERSION="1.0.4"; fi
+          if [ -z "$VERSION" ]; then VERSION="1.0.5"; fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "Detected version: $VERSION"
 
@@ -176,6 +176,6 @@ jobs:
           name: MoVpn v${{ env.VERSION }}
           body: |
             ### MoVpn v${{ env.VERSION }} (Android arm64-v8a)
-            - **Fixed Bash Heredoc Syntax Error in CI Workflow:** Moved inline Python patcher and Sing-box validation config into standalone files (`tools/go_cores/patch_singbox.py` and `tools/go_cores/test_client.json`) and verified all workflow shell scripts with `bash -n`.
+            - **Fixed `createNotificationChannel()` typo in `SingBoxVpnService.kt`:** Clean release APK compilation with all 4 verified pure-static ARM64 cores (`libmovpnhost.so`, `libtun2socks.so`, `libsingbox.so`, `libcloudflared.so`).
             - **All 4 Pure-Static ARM64 Cores Verified:** `libmovpnhost.so` (Kuwait Host Core), `libtun2socks.so` (Full TUN2SOCKS Bridge), `libsingbox.so` (Android SELinux-Safe Sing-box v1.10.7), and `libcloudflared.so`.
           files: MoVpn-v${{ env.VERSION }}-arm64-v8a.apk

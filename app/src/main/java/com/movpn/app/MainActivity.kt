@@ -350,7 +350,7 @@ private fun MoVpnAppRoot(viewModel: MoVpnViewModel) {
                             onOpenHostMode = { subStack.add(SubRoute.HOST_MODE) },
                             onOpenSplitTunneling = { subStack.add(SubRoute.SPLIT_TUNNEL) },
                             onOpenKillSwitch = viewModel::openAndroidKillSwitchSettings,
-                            onExportBackup = { exportBackupLauncher.launch("MoVpn_Backup_v1.0.4.json") },
+                            onExportBackup = { exportBackupLauncher.launch("MoVpn_Backup_v1.0.5.json") },
                             onImportMultiFileBackup = { importMultiBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
                             onClearLogs = { VpnRuntimeBus.clearLogs() }
                         )

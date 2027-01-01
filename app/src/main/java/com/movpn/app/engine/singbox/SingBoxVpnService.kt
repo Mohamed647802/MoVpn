@@ -379,7 +379,7 @@ class SingBoxVpnService : VpnService() {
         }
     }
 
-    private fun createChannel() {
+    private fun createNotificationChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val ch = NotificationChannel(CHANNEL_ID, "MoVpn Tunnel", NotificationManager.IMPORTANCE_LOW)
         ch.setShowBadge(false)
