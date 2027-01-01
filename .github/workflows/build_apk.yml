@@ -107,31 +107,7 @@ jobs:
           rm -rf /tmp/sing-box-src
           git clone --depth 1 --branch v1.10.7 https://github.com/SagerNet/sing-box.git /tmp/sing-box-src
           cp "$GITHUB_WORKSPACE/tools/go_cores/android_dns_fix.go" /tmp/sing-box-src/cmd/sing-box/android_dns_fix.go
-
-          # Patch sing-box route/router.go safely so Android 11-15 NETLINK_ROUTE EACCES is non-fatal
-          python3 - << 'PYEOF'
-          import re
-          from pathlib import Path
-          p = Path("/tmp/sing-box-src/route/router.go")
-          src = p.read_text(encoding="utf-8")
-          new_src, n1 = re.subn(
-              r'\br\.networkMonitor\.Start\(\)',
-              '(func() error { if os.Getenv("MOVPN_ANDROID_NO_NETLINK") == "1" { return nil }; return r.networkMonitor.Start() })()',
-              src
-          )
-          new_src, n2 = re.subn(
-              r'\br\.interfaceMonitor\.Start\(\)',
-              '(func() error { if os.Getenv("MOVPN_ANDROID_NO_NETLINK") == "1" { return nil }; return r.interfaceMonitor.Start() })()',
-              new_src
-          )
-          if (n1 + n2) > 0:
-              if '"os"' not in new_src:
-                  new_src = new_src.replace('import (\n', 'import (\n\t"os"\n', 1)
-              p.write_text(new_src, encoding="utf-8")
-              print(f"Patched sing-box route/router.go safely (networkMonitor={n1}, interfaceMonitor={n2}).")
-          else:
-              print("No Start() hook found in route/router.go; leaving untouched.")
-          PYEOF
+          python3 "$GITHUB_WORKSPACE/tools/go_cores/patch_singbox.py" /tmp/sing-box-src/route/router.go
 
           (
             cd /tmp/sing-box-src
@@ -142,42 +118,10 @@ jobs:
               -o "$JNI_DIR/libsingbox.so" \
               ./cmd/sing-box
 
-            # Verify client JSON config schema right here in CI!
             CGO_ENABLED=0 go build \
               -tags "with_quic,with_utls,with_reality_server,with_wireguard,with_clash_api" \
               -o /tmp/sing-box-check ./cmd/sing-box
-            cat > /tmp/test_client.json << 'JSONEOF'
-            {
-              "log": { "level": "info", "timestamp": true },
-              "dns": {
-                "servers": [
-                  { "tag": "proxy-dns", "address": "https://1.1.1.1/dns-query", "address_resolver": "direct-dns", "detour": "proxy" },
-                  { "tag": "direct-dns", "address": "1.1.1.1", "detour": "direct" }
-                ],
-                "rules": [ { "outbound": "any", "server": "direct-dns" } ],
-                "final": "proxy-dns"
-              },
-              "inbounds": [
-                { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 10808, "sniff": true }
-              ],
-              "outbounds": [
-                {
-                  "type": "vless", "tag": "proxy", "server": "test.trycloudflare.com", "server_port": 443,
-                  "uuid": "6964a19c-6780-45ca-852e-d7ba49997eee",
-                  "tls": { "enabled": true, "server_name": "test.trycloudflare.com", "utls": { "enabled": true, "fingerprint": "chrome" } },
-                  "transport": { "type": "ws", "path": "/movpn", "headers": { "Host": "test.trycloudflare.com" } }
-                },
-                { "type": "direct", "tag": "direct" },
-                { "type": "block", "tag": "block" }
-              ],
-              "route": {
-                "rules": [ { "ip_is_private": true, "outbound": "direct" } ],
-                "final": "proxy",
-                "auto_detect_interface": false
-              }
-            }
-            JSONEOF
-            /tmp/sing-box-check check -c /tmp/test_client.json
+            /tmp/sing-box-check check -c "$GITHUB_WORKSPACE/tools/go_cores/test_client.json"
             echo "VERIFIED: sing-box client JSON schema passed 100%!"
           )
 
@@ -208,7 +152,7 @@ jobs:
       - name: Detect App Version
         run: |
           VERSION=$(awk -F'"' '/versionName/ {print $2; exit}' app/build.gradle.kts)
-          if [ -z "$VERSION" ]; then VERSION="1.0.3"; fi
+          if [ -z "$VERSION" ]; then VERSION="1.0.4"; fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "Detected version: $VERSION"
 
@@ -232,8 +176,6 @@ jobs:
           name: MoVpn v${{ env.VERSION }}
           body: |
             ### MoVpn v${{ env.VERSION }} (Android arm64-v8a)
-            - **Fixed Go 1.23+ gVisor Build Error (`undefined: goready/gopark/semacquire`):** Upgraded `libtun2socks.so` build to `tun2socks/v2@latest` (`-checklinkname=0`) with automatic Go 1.21/1.20 fallbacks.
-            - **Fixed Kotlin `@Volatile` Local Variable Error:** Migrated thread-safe startup state in `KuwaitHostService` & `SingBoxVpnService` to `AtomicBoolean` / `AtomicReference`.
-            - **Hardened Sing-box Android SELinux Patch:** Safe regex-guarded `route/router.go` patch + CI JSON schema verification.
-            - **Full Dual-Engine + Pure-Go Kuwait Host Core (`libmovpnhost.so`) + Full TUN2SOCKS Bridge (`libtun2socks.so`) + Cloudflared (`libcloudflared.so`).**
+            - **Fixed Bash Heredoc Syntax Error in CI Workflow:** Moved inline Python patcher and Sing-box validation config into standalone files (`tools/go_cores/patch_singbox.py` and `tools/go_cores/test_client.json`) and verified all workflow shell scripts with `bash -n`.
+            - **All 4 Pure-Static ARM64 Cores Verified:** `libmovpnhost.so` (Kuwait Host Core), `libtun2socks.so` (Full TUN2SOCKS Bridge), `libsingbox.so` (Android SELinux-Safe Sing-box v1.10.7), and `libcloudflared.so`.
           files: MoVpn-v${{ env.VERSION }}-arm64-v8a.apk
