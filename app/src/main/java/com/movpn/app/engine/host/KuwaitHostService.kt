@@ -17,6 +17,7 @@ import com.movpn.app.MainActivity
 import com.movpn.app.R
 import com.movpn.app.core.HostNodeState
 import com.movpn.app.data.MoVpnStore
+import com.movpn.app.engine.AndroidCertHelper
 import com.movpn.app.engine.VpnRuntimeBus
 import com.movpn.app.engine.singbox.SingBoxParser
 import kotlinx.coroutines.CoroutineScope
@@ -95,6 +96,7 @@ class KuwaitHostService : Service() {
                     .redirectErrorStream(true)
                 sbPb.environment()["HOME"] = filesDir.absolutePath
                 sbPb.environment()["TMPDIR"] = cacheDir.absolutePath
+                AndroidCertHelper.applyTlsEnv(applicationContext, sbPb.environment())
                 val sbp = sbPb.start()
                 sbProcess = sbp
 
@@ -113,16 +115,32 @@ class KuwaitHostService : Service() {
                 ).directory(filesDir).redirectErrorStream(true)
                 cfPb.environment()["HOME"] = filesDir.absolutePath
                 cfPb.environment()["TMPDIR"] = cacheDir.absolutePath
+                AndroidCertHelper.applyTlsEnv(applicationContext, cfPb.environment())
                 val cfp = cfPb.start()
                 cfProcess = cfp
 
+                scope.launch {
+                    runCatching {
+                        sbp.inputStream.bufferedReader().useLines { lines ->
+                            lines.forEach { ln ->
+                                if (ln.isNotBlank()) VpnRuntimeBus.appendLog("HostSB", ln.take(180))
+                            }
+                        }
+                    }
+                }
+
                 val urlRegex = Regex("https://([a-zA-Z0-9-]+\\.trycloudflare\\.com)")
                 var tunnelHost: String? = null
+                var lastCfLine = ""
 
                 scope.launch {
                     runCatching {
                         cfp.inputStream.bufferedReader().useLines { lines ->
                             lines.forEach { line ->
+                                if (line.isNotBlank()) {
+                                    lastCfLine = line.take(160)
+                                    VpnRuntimeBus.appendLog("HostCF", lastCfLine)
+                                }
                                 if (tunnelHost == null) {
                                     val m = urlRegex.find(line)
                                     if (m != null) {
@@ -155,7 +173,7 @@ class KuwaitHostService : Service() {
                     waited++
                 }
                 if (tunnelHost == null) {
-                    throw IllegalStateException("Could not acquire tunnel URL. Check internet connection.")
+                    throw IllegalStateException("Could not acquire tunnel URL. Last log: ${lastCfLine.ifBlank { "Check internet connection" }}")
                 }
 
                 // Track data usage on host

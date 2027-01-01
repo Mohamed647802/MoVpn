@@ -24,6 +24,7 @@ import com.movpn.app.core.VpnConnectionState
 import com.movpn.app.core.VpnProfile
 import com.movpn.app.data.MoVpnStore
 import com.movpn.app.engine.NetworkTools
+import com.movpn.app.engine.AndroidCertHelper
 import com.movpn.app.engine.VpnRuntimeBus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -104,6 +105,7 @@ class SingBoxVpnService : VpnService() {
                     .redirectErrorStream(true)
                 pb.environment()["HOME"] = filesDir.absolutePath
                 pb.environment()["TMPDIR"] = cacheDir.absolutePath
+                AndroidCertHelper.applyTlsEnv(applicationContext, pb.environment())
                 val proc = pb.start()
                 singBoxProcess = proc
 

@@ -21,6 +21,11 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Set up Go for Static Android ARM64 Cores
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -39,31 +44,84 @@ jobs:
             echo "Generated signing keystore."
           fi
 
-      - name: Bundle Official Sing-box & Cloudflared arm64 Cores
+      - name: Build Pure-Static Android-Compatible Sing-box & Cloudflared (arm64-v8a)
+        env:
+          GOTOOLCHAIN: auto
         run: |
+          set -euo pipefail
           mkdir -p app/src/main/jniLibs/arm64-v8a
-          SB_URL=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest \
-            | grep -oE 'https://[^"]+linux-arm64\.tar\.gz' | head -n 1 || true)
-          echo "Detected sing-box URL: $SB_URL"
-          if [ -n "$SB_URL" ]; then
-            curl -fL -o /tmp/sing-box.tar.gz "$SB_URL"
-            tar -xzf /tmp/sing-box.tar.gz -C /tmp
-            SB_BIN=$(find /tmp -type f -name 'sing-box' | head -n 1)
-            cp "$SB_BIN" app/src/main/jniLibs/arm64-v8a/libsingbox.so
-            chmod +x app/src/main/jniLibs/arm64-v8a/libsingbox.so
-          fi
 
-          CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64"
-          curl -fL -o app/src/main/jniLibs/arm64-v8a/libcloudflared.so "$CF_URL" || true
-          if [ -f app/src/main/jniLibs/arm64-v8a/libcloudflared.so ]; then
-            chmod +x app/src/main/jniLibs/arm64-v8a/libcloudflared.so
-          fi
+          cat > /tmp/android_dns_fix.go << 'GOEOF'
+          package main
+
+          import (
+          	"context"
+          	"net"
+          	"os"
+          	"time"
+          )
+
+          func init() {
+          	if _, err := os.Stat("/etc/resolv.conf"); err != nil {
+          		net.DefaultResolver = &net.Resolver{
+          			PreferGo: true,
+          			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+          				d := net.Dialer{Timeout: 5 * time.Second}
+          				if conn, err := d.DialContext(ctx, "udp", "1.1.1.1:53"); err == nil {
+          					return conn, nil
+          				}
+          				return d.DialContext(ctx, "udp", "8.8.8.8:53")
+          			},
+          		}
+          	}
+          }
+          GOEOF
+
+          echo "=== [1/2] Building pure-static sing-box v1.10.7 (linux/arm64, CGO_ENABLED=0 + Android DNS fix) ==="
+          rm -rf /tmp/sing-box-src
+          git clone --depth 1 --branch v1.10.7 https://github.com/SagerNet/sing-box.git /tmp/sing-box-src
+          cp /tmp/android_dns_fix.go /tmp/sing-box-src/cmd/sing-box/android_dns_fix.go
+          (
+            cd /tmp/sing-box-src
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+              -v -trimpath \
+              -tags "with_quic,with_utls,with_reality_server,with_wireguard,with_clash_api" \
+              -ldflags "-s -w" \
+              -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libsingbox.so" \
+              ./cmd/sing-box
+          )
+
+          echo "=== [2/2] Building pure-static cloudflared (linux/arm64, CGO_ENABLED=0 + Android DNS fix) ==="
+          rm -rf /tmp/cloudflared-src
+          git clone --depth 1 https://github.com/cloudflare/cloudflared.git /tmp/cloudflared-src
+          cp /tmp/android_dns_fix.go /tmp/cloudflared-src/cmd/cloudflared/android_dns_fix.go
+          (
+            cd /tmp/cloudflared-src
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+              -v -trimpath \
+              -ldflags "-s -w" \
+              -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libcloudflared.so" \
+              ./cmd/cloudflared
+          )
+
+          chmod 755 app/src/main/jniLibs/arm64-v8a/libsingbox.so app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+          echo "=== Verifying ELF Static Linking (MUST NOT reference ld-linux!) ==="
+          file app/src/main/jniLibs/arm64-v8a/libsingbox.so app/src/main/jniLibs/arm64-v8a/libcloudflared.so
           ls -lh app/src/main/jniLibs/arm64-v8a/
+          if readelf -l app/src/main/jniLibs/arm64-v8a/libsingbox.so | grep -q "INTERP"; then
+            echo "FATAL: libsingbox.so is dynamically linked!"
+            exit 1
+          fi
+          if readelf -l app/src/main/jniLibs/arm64-v8a/libcloudflared.so | grep -q "INTERP"; then
+            echo "FATAL: libcloudflared.so is dynamically linked!"
+            exit 1
+          fi
+          echo "VERIFIED: Both binaries are 100% statically linked ARM64 ELF executables!"
 
       - name: Detect App Version
         run: |
           VERSION=$(awk -F'"' '/versionName/ {print $2; exit}' app/build.gradle.kts)
-          if [ -z "$VERSION" ]; then VERSION="1.0.0"; fi
+          if [ -z "$VERSION" ]; then VERSION="1.0.1"; fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "Detected version: $VERSION"
 
@@ -87,7 +145,7 @@ jobs:
           name: MoVpn v${{ env.VERSION }}
           body: |
             ### MoVpn v${{ env.VERSION }} (Android arm64-v8a)
-            - Dual-Engine: **Sing-box** (`VLESS + Reality / WS+TLS`, `WireGuard`, `Trojan`, `Hysteria2`, `Shadowsocks`) + Separate **OpenVPN** (`.ovpn`) module.
-            - Built-in **Kuwait Home Node (Host Mode)** with Zero Router Config, LAN Isolation, and No-Logs.
-            - Dashboard-first OLED Dark UI, Custom DNS, Real IP/Country Check, Split Tunneling, Kill Switch shortcut, Quick Settings Tile, QR Scanner, Subscriptions & Multi-File Backup/Restore.
+            - **Fixed `error=2, No such file or directory` on Android:** Compiled pure-static ARM64 ELF binaries (`libsingbox.so` v1.10.7 + `libcloudflared.so`) with zero glibc `ld-linux` dependency and automatic Android DNS resolver fallback (`1.1.1.1` / `8.8.8.8`).
+            - **Added `AndroidCertHelper`:** Automatically exports `AndroidCAStore` for TLS verification on Android 8–16+.
+            - **Fixed Status Bar Overlap:** Added safe `statusBarsPadding()` & `navigationBarsPadding()` on Host Mode and Split Tunneling screens for Android 15 edge-to-edge displays.
           files: MoVpn-v${{ env.VERSION }}-arm64-v8a.apk

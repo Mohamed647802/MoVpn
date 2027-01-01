@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -77,6 +79,8 @@ fun SplitTunnelScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(AppBg)
+            .statusBarsPadding()
+            .navigationBarsPadding()
     ) {
         Surface(color = AppSurface, border = BorderStroke(1.dp, AppBorder)) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(12.dp)) {
