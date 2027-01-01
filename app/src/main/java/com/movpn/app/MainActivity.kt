@@ -169,6 +169,20 @@ private fun MoVpnAppRoot(viewModel: MoVpnViewModel) {
         if (uri != null) viewModel.decodeQrFromGallery(uri)
     }
 
+    val exportLogsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) {
+            runCatching {
+                val allLogs = VpnRuntimeBus.logs.value.joinToString("\n")
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(allLogs.toByteArray(Charsets.UTF_8))
+                }
+                viewModel.emitToast(if (isArabic) "تم حفظ سجل الاتصال في ملف بنجاح ✅" else "Logs exported to file ✅")
+            }.onFailure {
+                viewModel.emitToast(if (isArabic) "تعذر حفظ ملف السجل" else "Failed to export logs")
+            }
+        }
+    }
+
     val exportBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) {
             runCatching {
@@ -350,8 +364,9 @@ private fun MoVpnAppRoot(viewModel: MoVpnViewModel) {
                             onOpenHostMode = { subStack.add(SubRoute.HOST_MODE) },
                             onOpenSplitTunneling = { subStack.add(SubRoute.SPLIT_TUNNEL) },
                             onOpenKillSwitch = viewModel::openAndroidKillSwitchSettings,
-                            onExportBackup = { exportBackupLauncher.launch("MoVpn_Backup_v1.0.5.json") },
+                            onExportBackup = { exportBackupLauncher.launch("MoVpn_Backup_v1.0.6.json") },
                             onImportMultiFileBackup = { importMultiBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                            onExportLogs = { exportLogsLauncher.launch("MoVpn_Logs_v1.0.6.txt") },
                             onClearLogs = { VpnRuntimeBus.clearLogs() }
                         )
                     }
