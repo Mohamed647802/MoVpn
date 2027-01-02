@@ -83,8 +83,8 @@ fun SettingsScreen(
     onOpenKillSwitch: () -> Unit,
     onExportBackup: () -> Unit,
     onImportMultiFileBackup: () -> Unit,
-    onExportLogs: () -> Unit,
-    onClearLogs: () -> Unit
+    onClearLogs: () -> Unit,
+    onExportLogs: () -> Unit
 ) {
     val ar = settings.language == AppLanguage.AR
     var customDnsDraft by remember(settings.customDnsIp) { mutableStateOf(settings.customDnsIp) }
@@ -324,7 +324,7 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("MoVpn v1.0.6 • Private Edition", style = MaterialTheme.typography.bodySmall, color = AppSecondary)
+                        Text("MoVpn v1.0.7 • Private Edition", style = MaterialTheme.typography.bodySmall, color = AppSecondary)
                         TextButton(onClick = { showLogsDialog = true }) {
                             Icon(Icons.Rounded.Terminal, null, tint = AppSecondary, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
@@ -353,13 +353,9 @@ fun SettingsScreen(
                 }
             },
             confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(onClick = onExportLogs, enabled = logs.isNotEmpty()) {
-                        Text(if (ar) "تصدير ملف (.txt)" else "Export .txt", color = AppSecondary, fontWeight = FontWeight.Bold)
-                    }
-                    TextButton(onClick = { showLogsDialog = false }) {
-                        Text(if (ar) "إغلاق" else "Close", color = AppPrimary)
-                    }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = onExportLogs) { Text(if (ar) "حفظ ملف" else "Save .txt", color = AppSecondary, fontWeight = FontWeight.Bold) }
+                    TextButton(onClick = { showLogsDialog = false }) { Text(if (ar) "إغلاق" else "Close", color = AppPrimary) }
                 }
             },
             dismissButton = {

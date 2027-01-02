@@ -37,6 +37,7 @@ class KuwaitHostService : Service() {
     companion object {
         const val ACTION_START = "com.movpn.app.HOST_START"
         const val ACTION_STOP = "com.movpn.app.HOST_STOP"
+        const val EXTRA_UUID = "host_uuid"
         private const val CHANNEL_ID = "movpn_host_channel"
         private const val NOTIF_ID = 1003
         private const val HOST_PORT = 18443
@@ -57,16 +58,17 @@ class KuwaitHostService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                startHostNode()
+                val explicitUuid = intent.getStringExtra(EXTRA_UUID)?.takeIf { it.isNotBlank() }
+                startHostNode(explicitUuid)
                 return START_STICKY
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startHostNode() {
+    private fun startHostNode(explicitUuid: String?) {
         val store = MoVpnStore(applicationContext)
-        val uuid = store.state.value.settings.hostSavedUuid.ifBlank {
+        val uuid = explicitUuid ?: store.state.value.settings.hostSavedUuid.ifBlank {
             UUID.randomUUID().toString().also { generated ->
                 store.updateSettings { it.copy(hostSavedUuid = generated) }
             }
@@ -110,7 +112,6 @@ class KuwaitHostService : Service() {
                 val hostReady = AtomicBoolean(false)
                 val lastHostLine = AtomicReference("")
 
-                // Drain host server logs IMMEDIATELY so we never lose startup output
                 scope.launch {
                     runCatching {
                         hp.inputStream.bufferedReader().useLines { lines ->
@@ -149,7 +150,7 @@ class KuwaitHostService : Service() {
                     it.copy(statusText = "Opening Cloudflare Quick Tunnel...")
                 }
 
-                // 2) Start Cloudflared Quick Tunnel (bypasses Kuwait 5G/Router CGNAT via HTTP/2 over port 443)
+                // 2) Start Cloudflared Quick Tunnel (bypasses Kuwait 5G/Router CGNAT via HTTP/2)
                 val cfPb = ProcessBuilder(
                     cfBin.absolutePath,
                     "tunnel",
@@ -168,6 +169,7 @@ class KuwaitHostService : Service() {
                 val urlRegex = Regex("https://([a-zA-Z0-9-]+\\.trycloudflare\\.com)")
                 val tunnelHost = AtomicReference<String?>(null)
                 val lastCfLine = AtomicReference("")
+                val lastCfErrLine = AtomicReference("")
 
                 scope.launch {
                     runCatching {
@@ -175,8 +177,15 @@ class KuwaitHostService : Service() {
                             lines.forEach { line ->
                                 val clean = line.trim()
                                 if (clean.isNotBlank()) {
-                                    val shortLine = clean.take(180)
+                                    val shortLine = clean.take(200)
                                     lastCfLine.set(shortLine)
+                                    if (clean.contains("ERR", ignoreCase = false) ||
+                                        clean.contains("Couldn't", ignoreCase = true) ||
+                                        clean.contains("error", ignoreCase = true) ||
+                                        clean.contains("failed", ignoreCase = true)
+                                    ) {
+                                        lastCfErrLine.set(shortLine)
+                                    }
                                     VpnRuntimeBus.appendLog("HostCF", shortLine)
                                 }
                                 if (tunnelHost.get() == null) {
@@ -213,13 +222,13 @@ class KuwaitHostService : Service() {
                     waited++
                 }
                 if (tunnelHost.get() == null) {
+                    delay(300L)
                     val cfCode = if (!cfp.isAlive) " (exit=${runCatching { cfp.exitValue() }.getOrDefault(-1)})" else ""
-                    throw IllegalStateException(
-                        "Tunnel failed$cfCode: ${lastCfLine.get().ifBlank { "Check internet connection & retry" }}"
-                    )
+                    val detail = lastCfErrLine.get().ifBlank { lastCfLine.get() }.ifBlank { "Check internet connection & retry" }
+                    throw IllegalStateException("Tunnel failed$cfCode: $detail")
                 }
 
-                // Track relayed bandwidth on host
+                // Track relayed bandwidth on host & watch both processes
                 val uid = Process.myUid()
                 val baseRx = AndroidTrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
                 val baseTx = AndroidTrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
@@ -231,8 +240,23 @@ class KuwaitHostService : Service() {
                         VpnRuntimeBus.updateHostState { it.copy(rxBytes = rx, txBytes = tx) }
                     }
                     if (VpnRuntimeBus.hostState.value.isRunning) {
-                        VpnRuntimeBus.appendLog("HostMode", "Host process stopped unexpectedly.")
-                        stopHostNode()
+                        delay(400L)
+                        val cfDead = cfProcess?.isAlive != true
+                        val hpDead = hostProcess?.isAlive != true
+                        val reason = when {
+                            cfDead -> {
+                                val code = runCatching { cfProcess?.exitValue() }.getOrNull()
+                                val detail = lastCfErrLine.get().ifBlank { lastCfLine.get() }
+                                "Cloudflared stopped (exit=$code): ${detail.ifBlank { "check logs" }}"
+                            }
+                            hpDead -> {
+                                val code = runCatching { hostProcess?.exitValue() }.getOrNull()
+                                "HostCore stopped (exit=$code): ${lastHostLine.get().ifBlank { "check logs" }}"
+                            }
+                            else -> "Host process stopped unexpectedly."
+                        }
+                        VpnRuntimeBus.appendLog("HostMode", "UNEXPECTED STOP: $reason")
+                        stopHostNode(errorReason = reason)
                         stopSelf()
                     }
                 }
@@ -263,10 +287,17 @@ class KuwaitHostService : Service() {
         hostProcess = null
     }
 
-    private fun stopHostNode() {
+    private fun stopHostNode(errorReason: String? = null) {
         stopProcesses()
         VpnRuntimeBus.updateHostState {
-            it.copy(isRunning = false, isStarting = false, statusText = "Stopped", shareUri = "", tunnelHost = "")
+            it.copy(
+                isRunning = false,
+                isStarting = false,
+                statusText = "Stopped",
+                shareUri = "",
+                tunnelHost = "",
+                errorMessage = errorReason
+            )
         }
         VpnRuntimeBus.appendLog("HostMode", "Kuwait Home Node stopped.")
         stopForeground(STOP_FOREGROUND_REMOVE)

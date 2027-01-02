@@ -73,6 +73,7 @@ fun HostModeScreen(
     onStartHost: () -> Unit,
     onStopHost: () -> Unit,
     onRegenerateUuid: () -> Unit,
+    onExportLogs: () -> Unit,
     onToast: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -162,6 +163,19 @@ fun HostModeScreen(
 
                         if (!hostState.errorMessage.isNullOrBlank()) {
                             Text(hostState.errorMessage, color = AppDanger, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            OutlinedButton(
+                                onClick = onExportLogs,
+                                border = BorderStroke(1.dp, AppSecondary),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (isArabic) "حفظ سجل التشخيص في ملف (.txt)" else "Export Diagnostic Logs (.txt)",
+                                    color = AppSecondary,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            }
                         }
 
                         if (hostState.isRunning) {

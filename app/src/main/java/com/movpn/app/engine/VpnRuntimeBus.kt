@@ -69,7 +69,7 @@ object VpnRuntimeBus {
         val ts = timeFmt.format(Date())
         val line = "[$ts] [$tag] $msg"
         val cur = _logs.value
-        _logs.value = (cur + line).takeLast(500)
+        _logs.value = (cur + line).takeLast(200)
     }
 
     fun clearLogs() {

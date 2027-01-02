@@ -29,22 +29,34 @@ class MoVpnStore(context: Context) {
     val state: StateFlow<MoVpnPersistedState> = _state.asStateFlow()
 
     private fun loadInitial(): MoVpnPersistedState {
-        return runCatching {
+        var needsSave = false
+        val loaded = runCatching {
             if (file.exists()) {
                 val parsed = json.decodeFromString<MoVpnPersistedState>(file.readText(Charsets.UTF_8))
                 if (parsed.settings.hostSavedUuid.isBlank()) {
+                    needsSave = true
                     parsed.copy(settings = parsed.settings.copy(hostSavedUuid = UUID.randomUUID().toString()))
                 } else parsed
             } else {
+                needsSave = true
                 MoVpnPersistedState(
                     settings = MoVpnSettings(hostSavedUuid = UUID.randomUUID().toString())
                 )
             }
         }.getOrElse {
+            needsSave = true
             MoVpnPersistedState(
                 settings = MoVpnSettings(hostSavedUuid = UUID.randomUUID().toString())
             )
         }
+        if (needsSave) {
+            runCatching {
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(json.encodeToString(loaded), Charsets.UTF_8)
+                tmp.renameTo(file)
+            }
+        }
+        return loaded
     }
 
     private fun persist(next: MoVpnPersistedState) {

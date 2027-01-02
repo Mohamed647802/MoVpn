@@ -307,7 +307,11 @@ class MoVpnViewModel(app: Application) : AndroidViewModel(app) {
     // Kuwait Home Node (Android Host Mode) Controls
     fun startKuwaitHostNode() {
         val ctx = getApplication<Application>()
-        val i = Intent(ctx, KuwaitHostService::class.java).apply { action = KuwaitHostService.ACTION_START }
+        val activeUuid = store.state.value.settings.hostSavedUuid
+        val i = Intent(ctx, KuwaitHostService::class.java).apply {
+            action = KuwaitHostService.ACTION_START
+            putExtra(KuwaitHostService.EXTRA_UUID, activeUuid)
+        }
         ctx.startForegroundService(i)
     }
 

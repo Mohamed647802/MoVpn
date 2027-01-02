@@ -169,20 +169,6 @@ private fun MoVpnAppRoot(viewModel: MoVpnViewModel) {
         if (uri != null) viewModel.decodeQrFromGallery(uri)
     }
 
-    val exportLogsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
-        if (uri != null) {
-            runCatching {
-                val allLogs = VpnRuntimeBus.logs.value.joinToString("\n")
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(allLogs.toByteArray(Charsets.UTF_8))
-                }
-                viewModel.emitToast(if (isArabic) "تم حفظ سجل الاتصال في ملف بنجاح ✅" else "Logs exported to file ✅")
-            }.onFailure {
-                viewModel.emitToast(if (isArabic) "تعذر حفظ ملف السجل" else "Failed to export logs")
-            }
-        }
-    }
-
     val exportBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) {
             runCatching {
@@ -192,6 +178,20 @@ private fun MoVpnAppRoot(viewModel: MoVpnViewModel) {
                 viewModel.emitToast(if (isArabic) "تم تصدير النسخة الاحتياطية بنجاح ✅" else "Backup exported ✅")
             }.onFailure {
                 viewModel.emitToast(if (isArabic) "تعذر حفظ النسخة الاحتياطية" else "Failed to save backup")
+            }
+        }
+    }
+
+    val exportLogsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) {
+            runCatching {
+                val content = VpnRuntimeBus.logs.value.joinToString("\n").ifBlank { "No logs yet." }
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(content.toByteArray(Charsets.UTF_8))
+                }
+                viewModel.emitToast(if (isArabic) "تم حفظ ملف السجل بنجاح ✅" else "Logs saved to file ✅")
+            }.onFailure {
+                viewModel.emitToast(if (isArabic) "تعذر حفظ ملف السجل" else "Failed to save logs")
             }
         }
     }
@@ -224,6 +224,7 @@ private fun MoVpnAppRoot(viewModel: MoVpnViewModel) {
                     onStartHost = viewModel::startKuwaitHostNode,
                     onStopHost = viewModel::stopKuwaitHostNode,
                     onRegenerateUuid = viewModel::regenerateHostUuid,
+                    onExportLogs = { exportLogsLauncher.launch("MoVpn_Logs_v1.0.7.txt") },
                     onToast = viewModel::emitToast
                 )
                 SubRoute.SPLIT_TUNNEL -> SplitTunnelScreen(
@@ -364,10 +365,10 @@ private fun MoVpnAppRoot(viewModel: MoVpnViewModel) {
                             onOpenHostMode = { subStack.add(SubRoute.HOST_MODE) },
                             onOpenSplitTunneling = { subStack.add(SubRoute.SPLIT_TUNNEL) },
                             onOpenKillSwitch = viewModel::openAndroidKillSwitchSettings,
-                            onExportBackup = { exportBackupLauncher.launch("MoVpn_Backup_v1.0.6.json") },
+                            onExportBackup = { exportBackupLauncher.launch("MoVpn_Backup_v1.0.7.json") },
                             onImportMultiFileBackup = { importMultiBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
-                            onExportLogs = { exportLogsLauncher.launch("MoVpn_Logs_v1.0.6.txt") },
-                            onClearLogs = { VpnRuntimeBus.clearLogs() }
+                            onClearLogs = { VpnRuntimeBus.clearLogs() },
+                            onExportLogs = { exportLogsLauncher.launch("MoVpn_Logs_v1.0.7.txt") }
                         )
                     }
                 }
