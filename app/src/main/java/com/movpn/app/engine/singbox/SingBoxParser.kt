@@ -244,13 +244,19 @@ object SingBoxParser {
         )
     }.getOrNull()
 
-    /** Builds a full sing-box client JSON configuration with local mixed SOCKS5/HTTP inbound on 127.0.0.1:10808 */
+    /** Builds a full sing-box client JSON configuration with DNS hijack (DoH over TCP), QUIC block, and local mixed inbound on 127.0.0.1:10808 */
     fun buildClientConfig(profile: VpnProfile, settings: MoVpnSettings, localPort: Int = 10808): String {
         if (profile.protocol == VpnProtocol.RAW_JSON) {
             return profile.rawUriOrConfig
         }
         val proxyOutbound = buildOutboundJson(profile)
-        val dnsAddress = settings.effectiveDohUrl().ifBlank { settings.effectiveDnsIp() }
+        val doh = settings.effectiveDohUrl().trim()
+        val rawIp = settings.effectiveDnsIp().trim().ifBlank { "1.1.1.1" }
+        val dnsAddress = when {
+            doh.isNotBlank() -> doh
+            rawIp.contains("://") -> rawIp
+            else -> "tcp://$rawIp"
+        }
 
         val root = buildJsonObject {
             put("log", buildJsonObject {
@@ -263,11 +269,13 @@ object SingBoxParser {
                         put("tag", "proxy-dns")
                         put("address", dnsAddress)
                         put("address_resolver", "direct-dns")
+                        put("strategy", "ipv4_only")
                         put("detour", "proxy")
                     })
                     add(buildJsonObject {
                         put("tag", "direct-dns")
                         put("address", "1.1.1.1")
+                        put("strategy", "ipv4_only")
                         put("detour", "direct")
                     })
                 })
@@ -278,6 +286,8 @@ object SingBoxParser {
                     })
                 })
                 put("final", "proxy-dns")
+                put("strategy", "ipv4_only")
+                put("independent_cache", true)
             })
             put("inbounds", buildJsonArray {
                 add(buildJsonObject {
@@ -286,6 +296,7 @@ object SingBoxParser {
                     put("listen", "127.0.0.1")
                     put("listen_port", localPort)
                     put("sniff", true)
+                    put("sniff_override_destination", true)
                 })
             })
             put("outbounds", buildJsonArray {
@@ -298,9 +309,26 @@ object SingBoxParser {
                     put("type", "block")
                     put("tag", "block")
                 })
+                add(buildJsonObject {
+                    put("type", "dns")
+                    put("tag", "dns-out")
+                })
             })
             put("route", buildJsonObject {
                 put("rules", buildJsonArray {
+                    add(buildJsonObject {
+                        put("protocol", "dns")
+                        put("outbound", "dns-out")
+                    })
+                    add(buildJsonObject {
+                        put("port", 53)
+                        put("outbound", "dns-out")
+                    })
+                    add(buildJsonObject {
+                        put("network", "udp")
+                        put("port", 443)
+                        put("outbound", "block")
+                    })
                     if (settings.bypassLan) {
                         add(buildJsonObject {
                             put("ip_is_private", true)
@@ -397,6 +425,7 @@ object SingBoxParser {
         val sni = params["sni"]?.ifBlank { null } ?: params["host"]?.ifBlank { null } ?: host
         val flow = params["flow"].orEmpty()
         val fp = params["fp"]?.ifBlank { null } ?: "chrome"
+        val rawAlpn = params["alpn"]?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }.orEmpty()
 
         return buildJsonObject {
             put("type", "vless")
@@ -412,6 +441,17 @@ object SingBoxParser {
                     put("server_name", sni)
                     if (params["allowInsecure"] == "1" || params["insecure"] == "1") {
                         put("insecure", true)
+                    }
+                    if (security == "tls") {
+                        val effectiveAlpn = when {
+                            netType == "ws" -> listOf("http/1.1")
+                            netType == "grpc" -> listOf("h2")
+                            rawAlpn.isNotEmpty() -> rawAlpn
+                            else -> emptyList()
+                        }
+                        if (effectiveAlpn.isNotEmpty()) {
+                            put("alpn", JsonArray(effectiveAlpn.map { JsonPrimitive(it) }))
+                        }
                     }
                     put("utls", buildJsonObject {
                         put("enabled", true)
@@ -429,14 +469,25 @@ object SingBoxParser {
 
             when (netType) {
                 "ws" -> {
-                    val wsPath = params["path"]?.ifBlank { null } ?: "/"
+                    val rawPath = params["path"]?.ifBlank { null } ?: "/"
                     val wsHost = params["host"]?.ifBlank { null } ?: sni
+                    var cleanPath = rawPath
+                    var maxEd = 0
+                    val edMatch = Regex("[?&]ed=(\\d+)").find(rawPath)
+                    if (edMatch != null) {
+                        maxEd = edMatch.groupValues[1].toIntOrNull() ?: 0
+                        cleanPath = rawPath.replace(edMatch.value, "").ifBlank { "/" }
+                    }
                     put("transport", buildJsonObject {
                         put("type", "ws")
-                        put("path", wsPath)
+                        put("path", cleanPath)
                         put("headers", buildJsonObject {
                             put("Host", wsHost)
                         })
+                        if (maxEd > 0) {
+                            put("max_early_data", maxEd)
+                            put("early_data_header_name", "Sec-WebSocket-Protocol")
+                        }
                     })
                 }
                 "grpc" -> {
@@ -455,6 +506,8 @@ object SingBoxParser {
         val host = uri.host.orEmpty()
         val port = if (uri.port > 0) uri.port else 443
         val sni = params["sni"]?.ifBlank { null } ?: host
+        val isWs = params["type"]?.equals("ws", true) == true
+        val wsHost = params["host"]?.ifBlank { null } ?: sni
         return buildJsonObject {
             put("type", "trojan")
             put("tag", "proxy")
@@ -464,12 +517,16 @@ object SingBoxParser {
             put("tls", buildJsonObject {
                 put("enabled", true)
                 put("server_name", sni)
+                if (isWs) put("alpn", buildJsonArray { add(JsonPrimitive("http/1.1")) })
                 if (params["allowInsecure"] == "1") put("insecure", true)
             })
-            if (params["type"]?.equals("ws", true) == true) {
+            if (isWs) {
                 put("transport", buildJsonObject {
                     put("type", "ws")
                     put("path", params["path"]?.ifBlank { null } ?: "/")
+                    put("headers", buildJsonObject {
+                        put("Host", wsHost)
+                    })
                 })
             }
         }

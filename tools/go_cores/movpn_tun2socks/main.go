@@ -9,12 +9,19 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	_ "unsafe"
 
 	"github.com/xjasonlyu/tun2socks/v2/engine"
 )
 
+//go:linkname defaultNS net.defaultNS
+var defaultNS []string
+
 func init() {
-	if _, err := os.Stat("/etc/resolv.conf"); err != nil {
+	_, resolvErr := os.Stat("/etc/resolv.conf")
+	_, androidPropErr := os.Stat("/system/build.prop")
+	if resolvErr != nil || androidPropErr == nil {
+		defaultNS = []string{"1.1.1.1:53", "8.8.8.8:53", "1.0.0.1:53"}
 		net.DefaultResolver = &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {

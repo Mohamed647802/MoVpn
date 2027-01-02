@@ -89,7 +89,33 @@ object NetworkTools {
         }.getOrNull()
         if (primary != null) return@withContext primary
 
-        // Fallback: ipapi.co
+        // Fallback 1: api.ip.sb/geoip
+        val secondary = runCatching {
+            val req = Request.Builder()
+                .url("https://api.ip.sb/geoip")
+                .header("User-Agent", "MoVpn/1.0")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val body = resp.body?.string().orEmpty()
+                val obj = json.parseToJsonElement(body).jsonObject
+                val ip = obj["ip"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null
+                IpCheckResult(
+                    ip = ip,
+                    country = obj["country"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    countryCode = obj["country_code"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    city = obj["city"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    isp = obj["isp"]?.jsonPrimitive?.contentOrNull
+                        ?: obj["organization"]?.jsonPrimitive?.contentOrNull
+                        ?: "",
+                    latencyMs = (System.currentTimeMillis() - start).coerceAtLeast(1L),
+                    viaTunnel = useLocalSingBoxProxy
+                )
+            }
+        }.getOrNull()
+        if (secondary != null) return@withContext secondary
+
+        // Fallback 2: ipapi.co
         runCatching {
             val req = Request.Builder()
                 .url("https://ipapi.co/json/")

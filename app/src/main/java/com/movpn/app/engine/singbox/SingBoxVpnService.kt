@@ -11,8 +11,10 @@ import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.net.TrafficStats as AndroidTrafficStats
 import android.net.VpnService
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.Process
 import androidx.core.app.NotificationCompat
 import com.movpn.app.MainActivity
@@ -51,12 +53,15 @@ class SingBoxVpnService : VpnService() {
         private const val CHANNEL_ID = "movpn_singbox_channel"
         private const val NOTIF_ID = 1001
         private const val LOCAL_MIXED_PORT = 10808
+        private const val TUN_MTU = 1280
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var vpnInterface: ParcelFileDescriptor? = null
     private var singBoxProcess: java.lang.Process? = null
     private var tun2SocksProcess: java.lang.Process? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var statsJob: Job? = null
     private var logJob: Job? = null
     private var t2sLogJob: Job? = null
@@ -77,6 +82,40 @@ class SingBoxVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
+    private fun acquirePowerLocks() {
+        runCatching {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MoVpn:VpnTunnelWakeLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld != true) wakeLock?.acquire()
+        }
+        runCatching {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "MoVpn:VpnWifiLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld != true) wifiLock?.acquire()
+        }
+    }
+
+    private fun releasePowerLocks() {
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        wifiLock = null
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wakeLock = null
+    }
+
     private fun startTunnel(profileId: String?) {
         val store = MoVpnStore(applicationContext)
         val state = store.state.value
@@ -92,11 +131,12 @@ class SingBoxVpnService : VpnService() {
         createNotificationChannel()
         startForegroundSafe(buildNotification(profile, "Connecting...", 0L, 0L))
         VpnRuntimeBus.setState(VpnConnectionState.CONNECTING, profile, EngineType.SING_BOX)
-        VpnRuntimeBus.appendLog("Sing-box", "Starting ${profile.countryFlag} ${profile.name} (${profile.protocol.badge})")
+        VpnRuntimeBus.appendLog("Sing-box", "Starting ${profile.countryFlag} ${profile.name} (${profile.protocol.badge}) | MTU=$TUN_MTU | DNS=${settings.effectiveDnsIp()}")
 
         scope.launch {
             runCatching {
                 stopInternalResources()
+                acquirePowerLocks()
 
                 val configJson = SingBoxParser.buildClientConfig(profile, settings, LOCAL_MIXED_PORT)
                 val cfgFile = File(filesDir, "singbox_client.json")
@@ -107,7 +147,7 @@ class SingBoxVpnService : VpnService() {
                 if (!coreBin.exists()) throw IllegalStateException("libsingbox.so missing in APK")
                 if (!t2sBin.exists()) throw IllegalStateException("libtun2socks.so missing in APK")
 
-                // 1) Start Sing-box Core (Local SOCKS5/HTTP Mixed Proxy on 127.0.0.1:10808)
+                // 1) Start Sing-box Core (Local SOCKS5/HTTP Mixed Proxy + DNS Hijack on 127.0.0.1:10808)
                 val pb = ProcessBuilder(coreBin.absolutePath, "run", "-c", cfgFile.absolutePath)
                     .directory(filesDir)
                     .redirectErrorStream(true)
@@ -125,7 +165,7 @@ class SingBoxVpnService : VpnService() {
                             lines.forEach { ln ->
                                 val clean = ln.trim()
                                 if (clean.isNotBlank()) {
-                                    val shortLine = clean.take(180)
+                                    val shortLine = clean.take(200)
                                     lastCoreLine.set(shortLine)
                                     VpnRuntimeBus.appendLog("Core", shortLine)
                                 }
@@ -158,13 +198,19 @@ class SingBoxVpnService : VpnService() {
                     throw IllegalStateException("Sing-box proxy port $LOCAL_MIXED_PORT not listening: ${lastCoreLine.get()}")
                 }
 
-                // 2) Establish Android TUN Interface + Split Tunneling (MoVpn itself excluded to avoid routing loops)
+                // 2) Establish Android TUN Interface (IPv4 + IPv6 trap, safe mobile MTU 1280, Dual DNS hijacked to DoH)
+                val primaryDns = settings.effectiveDnsIp().ifBlank { "1.1.1.1" }
+                val fallbackDns = if (primaryDns == "1.1.1.1") "8.8.8.8" else "1.1.1.1"
+
                 val builder = Builder()
                     .setSession("MoVpn • ${profile.name}")
-                    .setMtu(1400)
+                    .setMtu(TUN_MTU)
                     .addAddress("10.10.0.2", 30)
                     .addRoute("0.0.0.0", 0)
-                    .addDnsServer(settings.effectiveDnsIp())
+                    .addAddress("fdfe:dcba:9876::1", 126)
+                    .addRoute("::", 0)
+                    .addDnsServer(primaryDns)
+                    .addDnsServer(fallbackDns)
 
                 applySplitTunneling(builder, settings)
 
@@ -184,7 +230,7 @@ class SingBoxVpnService : VpnService() {
                     t2sBin.absolutePath,
                     "-sock", sockFile.absolutePath,
                     "-proxy", "socks5://127.0.0.1:$LOCAL_MIXED_PORT",
-                    "-mtu", "1400"
+                    "-mtu", TUN_MTU.toString()
                 ).directory(filesDir).redirectErrorStream(true)
                 t2sPb.environment()["HOME"] = filesDir.absolutePath
                 t2sPb.environment()["TMPDIR"] = cacheDir.absolutePath
@@ -201,7 +247,7 @@ class SingBoxVpnService : VpnService() {
                             lines.forEach { ln ->
                                 val clean = ln.trim()
                                 if (clean.isNotBlank()) {
-                                    val shortLine = clean.take(180)
+                                    val shortLine = clean.take(200)
                                     lastT2sLine.set(shortLine)
                                     VpnRuntimeBus.appendLog("TUN", shortLine)
                                     if (clean.contains("TUN2SOCKS_WAIT_FD")) t2sWaitFd.set(true)
@@ -237,17 +283,19 @@ class SingBoxVpnService : VpnService() {
 
                 val connectedAt = System.currentTimeMillis()
                 VpnRuntimeBus.setState(VpnConnectionState.CONNECTED, profile, EngineType.SING_BOX)
-                VpnRuntimeBus.appendLog("Sing-box", "Full TUN + Sing-box tunnel ACTIVE!")
+                VpnRuntimeBus.appendLog("Sing-box", "Full TUN + Sing-box tunnel ACTIVE! (DNS Hijack + QUIC Block + ALPN http/1.1)")
 
                 startTrafficMonitor(profile, connectedAt)
 
                 if (settings.autoCheckIpOnConnect) {
                     scope.launch {
-                        delay(1000L)
+                        delay(1200L)
                         val ipInfo = NetworkTools.checkRealIp(useLocalSingBoxProxy = true)
                         if (ipInfo != null) {
                             VpnRuntimeBus.updateIpCheck(ipInfo)
-                            VpnRuntimeBus.appendLog("IP-Check", "Verified IP: ${ipInfo.ip} (${ipInfo.country} / ${ipInfo.isp})")
+                            VpnRuntimeBus.appendLog("IP-Check", "Verified Tunnel IP: ${ipInfo.ip} (${ipInfo.country} / ${ipInfo.isp}) in ${ipInfo.latencyMs}ms")
+                        } else {
+                            VpnRuntimeBus.appendLog("IP-Check", "Warning: Tunnel IP check timed out (check server reachability / Core logs)")
                         }
                     }
                 }
@@ -350,6 +398,7 @@ class SingBoxVpnService : VpnService() {
         runCatching { vpnInterface?.close() }
         vpnInterface = null
         runCatching { File(filesDir, "tun_fd.sock").delete() }
+        releasePowerLocks()
     }
 
     private fun stopTunnel() {

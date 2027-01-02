@@ -324,7 +324,7 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("MoVpn v1.0.7 • Private Edition", style = MaterialTheme.typography.bodySmall, color = AppSecondary)
+                        Text("MoVpn v1.0.8 • Private Edition", style = MaterialTheme.typography.bodySmall, color = AppSecondary)
                         TextButton(onClick = { showLogsDialog = true }) {
                             Icon(Icons.Rounded.Terminal, null, tint = AppSecondary, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))

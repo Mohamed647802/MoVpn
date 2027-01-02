@@ -19,23 +19,75 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "unsafe"
 )
 
 const wsMagicGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+//go:linkname defaultNS net.defaultNS
+var defaultNS []string
+
 func init() {
-	if _, err := os.Stat("/etc/resolv.conf"); err != nil {
+	_, resolvErr := os.Stat("/etc/resolv.conf")
+	_, androidPropErr := os.Stat("/system/build.prop")
+	if resolvErr != nil || androidPropErr == nil {
+		defaultNS = []string{"1.1.1.1:53", "8.8.8.8:53", "1.0.0.1:53"}
 		net.DefaultResolver = &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				netType := network
+				if netType == "" {
+					netType = "udp"
+				}
 				d := net.Dialer{Timeout: 5 * time.Second}
-				if conn, err := d.DialContext(ctx, "udp", "1.1.1.1:53"); err == nil {
+				if conn, err := d.DialContext(ctx, netType, "1.1.1.1:53"); err == nil {
 					return conn, nil
 				}
-				return d.DialContext(ctx, "udp", "8.8.8.8:53")
+				if conn, err := d.DialContext(ctx, netType, "8.8.8.8:53"); err == nil {
+					return conn, nil
+				}
+				return d.DialContext(ctx, "tcp", "1.1.1.1:53")
 			},
 		}
 	}
+}
+
+type dnsCacheEntry struct {
+	ips     []net.IP
+	expires time.Time
+}
+
+var (
+	dnsCacheMu sync.RWMutex
+	dnsCache   = make(map[string]dnsCacheEntry, 256)
+)
+
+func lookupHostCached(ctx context.Context, host string) ([]net.IP, error) {
+	key := strings.ToLower(strings.TrimSpace(host))
+	now := time.Now()
+	dnsCacheMu.RLock()
+	if ent, ok := dnsCache[key]; ok && now.Before(ent.expires) && len(ent.ips) > 0 {
+		dnsCacheMu.RUnlock()
+		return ent.ips, nil
+	}
+	dnsCacheMu.RUnlock()
+
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, key)
+	if err != nil || len(addrs) == 0 {
+		return nil, fmt.Errorf("dns lookup failed for %s", key)
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		ips = append(ips, a.IP)
+	}
+
+	dnsCacheMu.Lock()
+	if len(dnsCache) > 2048 {
+		dnsCache = make(map[string]dnsCacheEntry, 256)
+	}
+	dnsCache[key] = dnsCacheEntry{ips: ips, expires: now.Add(120 * time.Second)}
+	dnsCacheMu.Unlock()
+	return ips, nil
 }
 
 func parseUUID(s string) ([16]byte, error) {
@@ -60,7 +112,7 @@ func isPrivateOrBlockedIP(ip net.IP) bool {
 		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return true
 	}
-	// Also block CGNAT 100.64.0.0/10
+	// Block CGNAT 100.64.0.0/10
 	if ip4 := ip.To4(); ip4 != nil {
 		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
 			return true
@@ -74,13 +126,11 @@ func dialPublic(ctx context.Context, network, host string, port uint16) (net.Con
 	if parsed := net.ParseIP(host); parsed != nil {
 		targetIPs = []net.IP{parsed}
 	} else {
-		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil || len(addrs) == 0 {
-			return nil, fmt.Errorf("dns lookup failed")
+		ips, err := lookupHostCached(ctx, host)
+		if err != nil {
+			return nil, err
 		}
-		for _, a := range addrs {
-			targetIPs = append(targetIPs, a.IP)
-		}
+		targetIPs = ips
 	}
 	// Strict LAN isolation: reject if ANY resolved IP is private/local
 	for _, ip := range targetIPs {
@@ -88,8 +138,8 @@ func dialPublic(ctx context.Context, network, host string, port uint16) (net.Con
 			return nil, errors.New("blocked private LAN destination")
 		}
 	}
-	dialer := &net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second}
-	// Prefer IPv4 first for maximum mobile stability
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	// Prefer IPv4 first for maximum mobile stability & speed
 	var ordered []net.IP
 	for _, ip := range targetIPs {
 		if ip.To4() != nil {
@@ -106,6 +156,9 @@ func dialPublic(ctx context.Context, network, host string, port uint16) (net.Con
 		addr := net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port))
 		c, err := dialer.DialContext(ctx, network, addr)
 		if err == nil {
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetNoDelay(true)
+			}
 			return c, nil
 		}
 		lastErr = err
@@ -116,12 +169,25 @@ func dialPublic(ctx context.Context, network, host string, port uint16) (net.Con
 	return nil, lastErr
 }
 
-// Minimal, zero-dependency RFC-6455 WebSocket wrapper over net.Conn
+// High-speed, zero-dependency RFC-6455 WebSocket wrapper over net.Conn
 type wsConn struct {
-	conn   net.Conn
-	br     *bufio.Reader
-	wmu    sync.Mutex
-	rBuf   []byte
+	conn net.Conn
+	br   *bufio.Reader
+	wmu  sync.Mutex
+	rBuf []byte
+}
+
+func decodeEarlyData(protoHeader string) []byte {
+	s := strings.TrimSpace(protoHeader)
+	if s == "" {
+		return nil
+	}
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
+		if b, err := enc.DecodeString(s); err == nil && len(b) >= 22 && b[0] == 0 {
+			return b
+		}
+	}
+	return nil
 }
 
 func upgradeWebSocket(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
@@ -134,6 +200,8 @@ func upgradeWebSocket(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return nil, errors.New("missing Sec-WebSocket-Key")
 	}
+	earlyData := decodeEarlyData(r.Header.Get("Sec-WebSocket-Protocol"))
+
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "Hijack unsupported", http.StatusInternalServerError)
@@ -142,6 +210,9 @@ func upgradeWebSocket(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 	conn, rw, err := hj.Hijack()
 	if err != nil {
 		return nil, err
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
 	}
 	sum := sha1.Sum([]byte(key + wsMagicGUID))
 	accept := base64.StdEncoding.EncodeToString(sum[:])
@@ -153,7 +224,7 @@ func upgradeWebSocket(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 		conn.Close()
 		return nil, err
 	}
-	return &wsConn{conn: conn, br: rw.Reader}, nil
+	return &wsConn{conn: conn, br: rw.Reader, rBuf: earlyData}, nil
 }
 
 func (ws *wsConn) readFrame() (byte, []byte, error) {
@@ -201,31 +272,42 @@ func (ws *wsConn) readFrame() (byte, []byte, error) {
 	return opcode, payload, nil
 }
 
-func (ws *wsConn) writeFrame(opcode byte, payload []byte) error {
+func (ws *wsConn) writeFrameParts(opcode byte, parts ...[]byte) error {
 	ws.wmu.Lock()
 	defer ws.wmu.Unlock()
-	n := len(payload)
+	total := 0
+	for _, p := range parts {
+		total += len(p)
+	}
 	var header [10]byte
 	header[0] = 0x80 | (opcode & 0x0F)
 	var hlen int
 	switch {
-	case n < 126:
-		header[1] = byte(n)
+	case total < 126:
+		header[1] = byte(total)
 		hlen = 2
-	case n <= 65535:
+	case total <= 65535:
 		header[1] = 126
-		binary.BigEndian.PutUint16(header[2:4], uint16(n))
+		binary.BigEndian.PutUint16(header[2:4], uint16(total))
 		hlen = 4
 	default:
 		header[1] = 127
-		binary.BigEndian.PutUint64(header[2:10], uint64(n))
+		binary.BigEndian.PutUint64(header[2:10], uint64(total))
 		hlen = 10
 	}
-	buf := make([]byte, hlen+n)
-	copy(buf[:hlen], header[:hlen])
-	copy(buf[hlen:], payload)
-	_, err := ws.conn.Write(buf)
+	bufs := make(net.Buffers, 0, 1+len(parts))
+	bufs = append(bufs, header[:hlen])
+	for _, p := range parts {
+		if len(p) > 0 {
+			bufs = append(bufs, p)
+		}
+	}
+	_, err := bufs.WriteTo(ws.conn)
 	return err
+}
+
+func (ws *wsConn) writeFrame(opcode byte, payload []byte) error {
+	return ws.writeFrameParts(opcode, payload)
 }
 
 func (ws *wsConn) Read(p []byte) (int, error) {
@@ -235,16 +317,16 @@ func (ws *wsConn) Read(p []byte) (int, error) {
 			return 0, err
 		}
 		switch op {
-		case 0x0, 0x1, 0x2: // continuation, text, binary
+		case 0x0, 0x1, 0x2:
 			if len(payload) > 0 {
 				ws.rBuf = payload
 			}
-		case 0x8: // close
+		case 0x8:
 			_ = ws.writeFrame(0x8, nil)
 			return 0, io.EOF
-		case 0x9: // ping -> pong
+		case 0x9:
 			_ = ws.writeFrame(0xA, payload)
-		case 0xA: // pong
+		case 0xA:
 		}
 	}
 	n := copy(p, ws.rBuf)
@@ -268,9 +350,8 @@ func (ws *wsConn) Close() error {
 
 func handleVless(ws *wsConn, expectedUUID [16]byte) {
 	defer ws.Close()
-	reader := bufio.NewReaderSize(ws, 32*1024)
+	reader := bufio.NewReaderSize(ws, 64*1024)
 
-	// VLESS v0 header: [1B ver][16B uuid][1B addonLen][addon][1B cmd][2B port][1B atyp][addr]
 	var head [18]byte
 	if _, err := io.ReadFull(reader, head[:]); err != nil {
 		return
@@ -298,13 +379,13 @@ func handleVless(ws *wsConn, expectedUUID [16]byte) {
 
 	var host string
 	switch atyp {
-	case 1: // IPv4
+	case 1:
 		var b [4]byte
 		if _, err := io.ReadFull(reader, b[:]); err != nil {
 			return
 		}
 		host = net.IP(b[:]).String()
-	case 2: // Domain
+	case 2:
 		l, err := reader.ReadByte()
 		if err != nil {
 			return
@@ -314,7 +395,7 @@ func handleVless(ws *wsConn, expectedUUID [16]byte) {
 			return
 		}
 		host = string(db)
-	case 3: // IPv6
+	case 3:
 		var b [16]byte
 		if _, err := io.ReadFull(reader, b[:]); err != nil {
 			return
@@ -324,7 +405,7 @@ func handleVless(ws *wsConn, expectedUUID [16]byte) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
 	switch cmd {
@@ -335,30 +416,48 @@ func handleVless(ws *wsConn, expectedUUID [16]byte) {
 		}
 		defer remote.Close()
 
-		// Send VLESS response header [0x00, 0x00]
-		if _, err := ws.Write([]byte{0x00, 0x00}); err != nil {
-			return
-		}
-
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			buf := make([]byte, 32*1024)
+			buf := make([]byte, 64*1024)
 			_, _ = io.CopyBuffer(remote, reader, buf)
 			if tc, ok := remote.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
+			_ = remote.SetReadDeadline(time.Now().Add(5 * time.Second))
 		}()
 		go func() {
 			defer wg.Done()
-			buf := make([]byte, 32*1024)
-			_, _ = io.CopyBuffer(ws, remote, buf)
+			buf := make([]byte, 64*1024)
+			first := true
+			vlessRespHdr := []byte{0x00, 0x00}
+			for {
+				n, rerr := remote.Read(buf)
+				if n > 0 {
+					var werr error
+					if first {
+						first = false
+						werr = ws.writeFrameParts(0x2, vlessRespHdr, buf[:n])
+					} else {
+						werr = ws.writeFrame(0x2, buf[:n])
+					}
+					if werr != nil {
+						break
+					}
+				}
+				if rerr != nil {
+					if first {
+						_ = ws.writeFrame(0x2, vlessRespHdr)
+					}
+					break
+				}
+			}
 			_ = ws.Close()
 		}()
 		wg.Wait()
 
-	case 2: // UDP (VLESS length-prefixed framing — enables DNS over tunnel!)
+	case 2: // UDP
 		remote, err := dialPublic(ctx, "udp", host, port)
 		if err != nil {
 			return
@@ -398,7 +497,7 @@ func handleVless(ws *wsConn, expectedUUID [16]byte) {
 					_ = remote.Close()
 					return
 				}
-				_ = remote.SetWriteDeadline(time.Now().Add(20 * time.Second))
+				_ = remote.SetWriteDeadline(time.Now().Add(15 * time.Second))
 				if _, err := remote.Write(pkt); err != nil {
 					return
 				}
@@ -408,7 +507,7 @@ func handleVless(ws *wsConn, expectedUUID [16]byte) {
 			defer wg.Done()
 			buf := make([]byte, 65535)
 			for {
-				_ = remote.SetReadDeadline(time.Now().Add(30 * time.Second))
+				_ = remote.SetReadDeadline(time.Now().Add(20 * time.Second))
 				n, err := remote.Read(buf)
 				if err != nil {
 					_ = ws.Close()
